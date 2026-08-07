@@ -1,8 +1,10 @@
 import React, { useState, useEffect, useMemo, useCallback } from "react";
-import { Clock, Plus, Trash2, Users, CalendarDays, FileBarChart, X, LogIn, LogOut, Pencil, Check } from "lucide-react";
-import { subscribeToData, saveData } from "./firebase";
+import { Clock, Plus, Trash2, Users, CalendarDays, FileBarChart, X, LogIn, LogOut, Pencil, Check, ShieldCheck, UserCircle, ArrowRight } from "lucide-react";
+import { subscribeToData, saveData, addEmployeeToSharedData, updateEmployeeName, subscribeToRates, setEmployeeRate, ensureAuthed } from "./firebase";
+import { ensureAdminSeed, loginUser, registerUser, changePassword, completeProfile, updateUserProfile, fetchUser, SESSION_KEY } from "./auth";
 import drbarLogo from "./assets/drbar.png";
 import chaplinLogo from "./assets/chaplin.png";
+import logoImg from "./assets/logo.png";
 
 const COLORS = {
   ink: "#23211D",
@@ -59,12 +61,353 @@ function monthLabel(key) {
 }
 
 export default function App() {
+  const [session, setSession] = useState(null); // { username, fullName, role, mustChangePassword, employeeId }
+  const [checking, setChecking] = useState(true);
+  const [screen, setScreen] = useState("login"); // login | register
+
+  useEffect(() => {
+    (async () => {
+      try {
+        await ensureAuthed();
+        await ensureAdminSeed();
+        const savedUsername = window.localStorage.getItem(SESSION_KEY);
+        if (savedUsername) {
+          const u = await fetchUser(savedUsername);
+          if (u) setSession(u);
+        }
+      } catch (e) {
+        // ignore, just show login
+      } finally {
+        setChecking(false);
+      }
+    })();
+  }, []);
+
+  const handleLoggedIn = (user) => {
+    window.localStorage.setItem(SESSION_KEY, user.username);
+    setSession(user);
+  };
+
+  // Used by the personal page after a successful profile edit, to keep the
+  // header + rest of the app showing the up-to-date name/bank details.
+  const handleUpdateSession = (patch) => {
+    setSession((s) => ({ ...s, ...patch }));
+  };
+
+  const handleLogout = () => {
+    window.localStorage.removeItem(SESSION_KEY);
+    setSession(null);
+    setScreen("login");
+  };
+
+  if (checking) {
+    return (
+      <div dir="rtl" style={{ minHeight: "100vh", width: "100%", background: COLORS.paper, display: "flex", alignItems: "center", justifyContent: "center", fontFamily: "'Assistant','Segoe UI',sans-serif" }}>
+        <div className="mono" style={{ color: COLORS.muted }}>טוען…</div>
+      </div>
+    );
+  }
+
+  if (!session) {
+    return screen === "login" ? (
+      <LoginScreen onLoggedIn={handleLoggedIn} onGoRegister={() => setScreen("register")} />
+    ) : (
+      <RegisterScreen onRegistered={handleLoggedIn} onGoLogin={() => setScreen("login")} />
+    );
+  }
+
+  if (session.mustChangePassword) {
+    return (
+      <ForceChangePasswordScreen
+        session={session}
+        onDone={(updated) => setSession(updated)}
+        onLogout={handleLogout}
+      />
+    );
+  }
+
+  // Strict === false so accounts that predate this field (e.g. the seeded
+  // admin, or anyone already fully registered) are never forced through it.
+  if (session.profileComplete === false) {
+    return (
+      <CompleteProfileScreen
+        session={session}
+        onDone={(updated) => setSession(updated)}
+        onLogout={handleLogout}
+      />
+    );
+  }
+
+  return <MainApp session={session} onLogout={handleLogout} onUpdateSession={handleUpdateSession} />;
+}
+
+function AuthShell({ children }) {
+  return (
+    <div dir="rtl" style={{ minHeight: "100vh", width: "100%", background: COLORS.paper, display: "flex", alignItems: "center", justifyContent: "center", padding: 20, fontFamily: "'Assistant','Segoe UI',sans-serif" }}>
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=Assistant:wght@400;600;700&family=JetBrains+Mono:wght@500;700&display=swap');
+        * { box-sizing: border-box; }
+        .mono { font-family: 'JetBrains Mono', 'Courier New', monospace; }
+      `}</style>
+      <div style={{ width: "100%", maxWidth: 360 }}>
+        <div style={{ textAlign: "center", marginBottom: 22 }}>
+          <div style={{ width: 52, height: 52, borderRadius: "50%", border: `2px solid ${COLORS.brass}`, display: "flex", alignItems: "center", justifyContent: "center", margin: "0 auto 10px" }}>
+            <Clock size={24} color={COLORS.brass} />
+          </div>
+          <div style={{ fontWeight: 700, fontSize: 22, color: COLORS.text }}>BarisTime</div>
+          <div style={{ fontSize: 12.5, color: COLORS.muted }}>מעקב שעות עבודה לאירועים</div>
+        </div>
+        <Card>{children}</Card>
+      </div>
+    </div>
+  );
+}
+
+function FieldInput(props) {
+  return (
+    <input
+      {...props}
+      style={{ width: "100%", padding: "10px 12px", border: `1px solid ${COLORS.border}`, borderRadius: 7, marginBottom: 10, boxSizing: "border-box", fontSize: 14, ...(props.style || {}) }}
+    />
+  );
+}
+
+function ErrorMsg({ text }) {
+  if (!text) return null;
+  return <div style={{ color: COLORS.rust, fontSize: 12.5, marginBottom: 10 }}>{text}</div>;
+}
+
+function LoginScreen({ onLoggedIn, onGoRegister }) {
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const submit = async () => {
+    setError("");
+    setBusy(true);
+    try {
+      const user = await loginUser(username, password);
+      onLoggedIn(user);
+    } catch (e) {
+      setError(e.message || "שגיאה בהתחברות");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <AuthShell>
+      <div style={{ fontWeight: 700, marginBottom: 14, fontSize: 15 }}>התחברות</div>
+      <ErrorMsg text={error} />
+      <FieldInput placeholder="שם משתמש" value={username} onChange={(e) => setUsername(e.target.value)} onKeyDown={(e) => e.key === "Enter" && submit()} />
+      <FieldInput placeholder="סיסמה" type="password" value={password} onChange={(e) => setPassword(e.target.value)} onKeyDown={(e) => e.key === "Enter" && submit()} />
+      <Btn variant="brass" style={{ width: "100%", justifyContent: "center", marginBottom: 10 }} onClick={submit}>
+        {busy ? "מתחבר/ת…" : "התחברות"}
+      </Btn>
+      <button
+        onClick={onGoRegister}
+        style={{ width: "100%", background: "none", border: "none", color: COLORS.muted, fontSize: 13, textDecoration: "underline", cursor: "pointer" }}
+      >
+        עובד/ת חדש/ה? הרשמה עם קוד הזמנה
+      </button>
+    </AuthShell>
+  );
+}
+
+function RegisterScreen({ onRegistered, onGoLogin }) {
+  const [inviteCode, setInviteCode] = useState("");
+  const [username, setUsername] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const submit = async () => {
+    setError("");
+    setBusy(true);
+    try {
+      const user = await registerUser(inviteCode, username);
+      // also add this person as a placeholder employee (real name is set once
+      // they complete their profile) so they show up in events/summary right away
+      await addEmployeeToSharedData({ id: user.employeeId, name: user.fullName, rate: null });
+      onRegistered(user);
+    } catch (e) {
+      setError(e.message || "שגיאה בהרשמה");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <AuthShell>
+      <div style={{ fontWeight: 700, marginBottom: 4, fontSize: 15 }}>הרשמה</div>
+      <div style={{ fontSize: 12.5, color: COLORS.muted, marginBottom: 14 }}>הסיסמה הראשונית תהיה <span className="mono">1234</span>, ותצטרך/י להחליף אותה ולהשלים פרטים אישיים בכניסה הראשונה.</div>
+      <ErrorMsg text={error} />
+      <FieldInput placeholder="קוד הזמנה" value={inviteCode} onChange={(e) => setInviteCode(e.target.value)} />
+      <FieldInput placeholder="שם משתמש" value={username} onChange={(e) => setUsername(e.target.value)} onKeyDown={(e) => e.key === "Enter" && submit()} />
+      <Btn variant="brass" style={{ width: "100%", justifyContent: "center", marginBottom: 10 }} onClick={submit}>
+        {busy ? "נרשם/ת…" : "הרשמה"}
+      </Btn>
+      <button
+        onClick={onGoLogin}
+        style={{ width: "100%", background: "none", border: "none", color: COLORS.muted, fontSize: 13, textDecoration: "underline", cursor: "pointer" }}
+      >
+        כבר יש לך משתמש? התחברות
+      </button>
+    </AuthShell>
+  );
+}
+
+function ForceChangePasswordScreen({ session, onDone, onLogout }) {
+  const [oldPassword, setOldPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const submit = async () => {
+    setError("");
+    if (newPassword !== confirmPassword) {
+      setError("הסיסמאות החדשות אינן תואמות");
+      return;
+    }
+    setBusy(true);
+    try {
+      await changePassword(session.username, oldPassword, newPassword);
+      onDone({ ...session, mustChangePassword: false });
+    } catch (e) {
+      setError(e.message || "שגיאה בשינוי הסיסמה");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <AuthShell>
+      <div style={{ fontWeight: 700, marginBottom: 4, fontSize: 15 }}>נדרש שינוי סיסמה</div>
+      <div style={{ fontSize: 12.5, color: COLORS.muted, marginBottom: 14 }}>שלום {session.fullName}, זו הכניסה הראשונה שלך — יש להחליף את הסיסמה הראשונית לפני שממשיכים.</div>
+      <ErrorMsg text={error} />
+      <FieldInput placeholder="הסיסמה הנוכחית (1234)" type="password" value={oldPassword} onChange={(e) => setOldPassword(e.target.value)} />
+      <FieldInput placeholder="סיסמה חדשה" type="password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} />
+      <FieldInput placeholder="אימות סיסמה חדשה" type="password" value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} onKeyDown={(e) => e.key === "Enter" && submit()} />
+      <Btn variant="brass" style={{ width: "100%", justifyContent: "center", marginBottom: 10 }} onClick={submit}>
+        {busy ? "מעדכן/ת…" : "עדכון סיסמה"}
+      </Btn>
+      <button
+        onClick={onLogout}
+        style={{ width: "100%", background: "none", border: "none", color: COLORS.muted, fontSize: 13, textDecoration: "underline", cursor: "pointer" }}
+      >
+        התנתקות
+      </button>
+    </AuthShell>
+  );
+}
+
+// Shown once, right after the forced first password change, for accounts
+// with profileComplete === false. Collects full name, phone, and bank
+// details, then marks the profile complete and syncs the shared employee name.
+function CompleteProfileScreen({ session, onDone, onLogout }) {
+  const [fullName, setFullName] = useState("");
+  const [phone, setPhone] = useState("");
+  const [bankNumber, setBankNumber] = useState("");
+  const [branchNumber, setBranchNumber] = useState("");
+  const [accountNumber, setAccountNumber] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const submit = async () => {
+    setError("");
+    setBusy(true);
+    try {
+      const updated = await completeProfile(session.username, {
+        fullName,
+        phone,
+        bankDetails: { bankNumber, branchNumber, accountNumber },
+      });
+      if (session.employeeId) {
+        await updateEmployeeName(session.employeeId, updated.fullName);
+      }
+      onDone(updated);
+    } catch (e) {
+      setError(e.message || "שגיאה בשמירת הפרטים");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <AuthShell>
+      <div style={{ fontWeight: 700, marginBottom: 4, fontSize: 15 }}>השלמת פרטים אישיים</div>
+      <div style={{ fontSize: 12.5, color: COLORS.muted, marginBottom: 14 }}>שלום {session.username}, נותר להשלים את הפרטים האישיים ופרטי חשבון הבנק לפני שממשיכים.</div>
+      <ErrorMsg text={error} />
+      <FieldInput placeholder="שם מלא בעברית" value={fullName} onChange={(e) => setFullName(e.target.value)} />
+      <FieldInput
+        placeholder="מספר טלפון (לדוגמה 0501234567)"
+        value={phone}
+        onChange={(e) => setPhone(e.target.value)}
+        inputMode="tel"
+      />
+
+      <div style={{ fontWeight: 700, fontSize: 12.5, color: COLORS.muted, margin: "10px 0 8px" }}>פרטי חשבון בנק</div>
+      <FieldInput
+        placeholder="מספר בנק (1-2 ספרות)"
+        value={bankNumber}
+        onChange={(e) => setBankNumber(e.target.value)}
+        inputMode="numeric"
+        maxLength={2}
+      />
+      <FieldInput
+        placeholder="מספר סניף"
+        value={branchNumber}
+        onChange={(e) => setBranchNumber(e.target.value)}
+        inputMode="numeric"
+      />
+      <FieldInput
+        placeholder="מספר חשבון"
+        value={accountNumber}
+        onChange={(e) => setAccountNumber(e.target.value)}
+        onKeyDown={(e) => e.key === "Enter" && submit()}
+        inputMode="numeric"
+      />
+
+      <Btn variant="brass" style={{ width: "100%", justifyContent: "center", marginBottom: 10 }} onClick={submit}>
+        {busy ? "שומר/ת…" : "שמירה והמשך"}
+      </Btn>
+      <button
+        onClick={onLogout}
+        style={{ width: "100%", background: "none", border: "none", color: COLORS.muted, fontSize: 13, textDecoration: "underline", cursor: "pointer" }}
+      >
+        התנתקות
+      </button>
+    </AuthShell>
+  );
+}
+
+function MainApp({ session, onLogout, onUpdateSession }) {
   const [data, setData] = useState({ employees: [], events: [] });
   const [loaded, setLoaded] = useState(false);
   const [tab, setTab] = useState("events");
   const [activeEventId, setActiveEventId] = useState(null);
   const [saveState, setSaveState] = useState("idle"); // idle | saving | saved
-  const [currentUserId, setCurrentUserId] = useState("");
+  const [showProfile, setShowProfile] = useState(false);
+  const role = session.role;
+  const isAdmin = role === "admin";
+  const [rates, setRates] = useState({});
+
+  // Rates are only readable by admins per the security rules - regular
+  // users simply never subscribe, so they never see anyone's pay.
+  useEffect(() => {
+    if (!isAdmin) return;
+    const unsub = subscribeToRates((r) => setRates(r));
+    return () => unsub && unsub();
+  }, [isAdmin]);
+
+  const updateRate = useCallback(async (employeeId, rate) => {
+    try {
+      await setEmployeeRate(employeeId, rate);
+    } catch (e) {
+      console.error("Failed to set rate", e);
+    }
+  }, []);
 
   // Load + live-sync from Firestore (updates instantly when any device saves)
   useEffect(() => {
@@ -93,8 +436,10 @@ export default function App() {
     return () => clearTimeout(t);
   }, [data, loaded]);
 
-  const addEmployee = useCallback((name, rate) => {
-    setData((d) => ({ ...d, employees: [...d.employees, { id: uid(), name, rate: rate || null }] }));
+  const addEmployee = useCallback((name, rate, explicitId) => {
+    const id = explicitId || uid();
+    setData((d) => ({ ...d, employees: [...d.employees, { id, name }] }));
+    if (rate) setEmployeeRate(id, rate).catch((e) => console.error(e));
   }, []);
 
   const removeEmployee = useCallback((id) => {
@@ -154,7 +499,7 @@ export default function App() {
   const activeEvent = data.events.find((e) => e.id === activeEventId) || null;
 
   return (
-    <div dir="rtl" style={{ fontFamily: "'Assistant','Segoe UI',sans-serif", background: COLORS.paper, minHeight: "100%", color: COLORS.text }}>
+    <div dir="rtl" style={{ fontFamily: "'Assistant','Segoe UI',sans-serif", background: COLORS.paper, minHeight: "100vh", width: "100%", color: COLORS.text }}>
       <style>{`
         @import url('https://fonts.googleapis.com/css2?family=Assistant:wght@400;600;700&family=JetBrains+Mono:wght@500;700&display=swap');
         * { box-sizing: border-box; }
@@ -180,12 +525,12 @@ export default function App() {
 
         @media (max-width: 700px) {
           .events-grid { grid-template-columns: 1fr; }
-          .header-logos img { height: 34px !important; }
+          .header-logos img { height: 48px !important; }
           .header-inner { justify-content: center; text-align: center; }
           .tabs-inner button { padding: 10px 12px !important; font-size: 13px !important; white-space: nowrap; }
         }
         @media (max-width: 420px) {
-          .header-logos img { height: 28px !important; }
+          .header-logos img { height: 38px !important; }
         }
       `}</style>
 
@@ -193,12 +538,12 @@ export default function App() {
       <div style={{ background: COLORS.ink, color: COLORS.paper, padding: "14px 20px" }}>
         <div className="header-inner" style={{ maxWidth: 880, margin: "0 auto", display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 12 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <div className="header-logos" style={{ display: "flex", alignItems: "center", gap: 10 }}>
-              <img src={drbarLogo} alt="Dr. Bar" style={{ height: 44, width: "auto", objectFit: "contain" }} />
-              <img src={chaplinLogo} alt="Chaplin" style={{ height: 44, width: "auto", objectFit: "contain" }} />
+            <div className="header-logos" style={{ display: "flex", alignItems: "center", gap: 12 }}>
+              <img src={drbarLogo} alt="Dr. Bar" style={{ height: 64, width: "auto", objectFit: "contain" }} />
+              <img src={chaplinLogo} alt="Chaplin" style={{ height: 64, width: "auto", objectFit: "contain" }} />
             </div>
-            <div style={{ width: 36, height: 36, borderRadius: "50%", border: `2px solid ${COLORS.brass}`, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
-              <Clock size={18} color={COLORS.brass} />
+            <div style={{ width: 36, height: 36, borderRadius: "50%", border: `2px solid ${COLORS.brass}`, overflow: "hidden", flexShrink: 0 }}>
+              <img src={logoImg} alt="BarisTime" style={{ width: "100%", height: "100%", objectFit: "cover" }} />
             </div>
             <div>
               <div style={{ fontWeight: 700, fontSize: 18, letterSpacing: 0.3 }}>BarisTime</div>
@@ -206,16 +551,25 @@ export default function App() {
             </div>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-            <select
-              value={currentUserId}
-              onChange={(e) => setCurrentUserId(e.target.value)}
-              style={{ padding: "6px 10px", borderRadius: 7, border: `1px solid ${COLORS.brass}`, background: "#2E2B25", color: COLORS.paper, fontSize: 13 }}
+            <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13 }}>
+              {isAdmin && <ShieldCheck size={15} color={COLORS.brass} />}
+              <span>{session.fullName}</span>
+              {isAdmin && <span className="mono" style={{ fontSize: 10.5, color: "#C9A227" }}>מנהל</span>}
+            </div>
+            <button
+              onClick={() => setShowProfile((v) => !v)}
+              title="האזור האישי"
+              style={{ background: showProfile ? COLORS.brass : "none", border: `1px solid #4A473E`, borderRadius: 6, padding: "5px 8px", cursor: "pointer", color: COLORS.paper, display: "flex", alignItems: "center" }}
             >
-              <option value="">מי אתה?</option>
-              {data.employees.map((e) => (
-                <option key={e.id} value={e.id}>{e.name}</option>
-              ))}
-            </select>
+              <UserCircle size={14} />
+            </button>
+            <button
+              onClick={onLogout}
+              title="התנתקות"
+              style={{ background: "none", border: `1px solid #4A473E`, borderRadius: 6, padding: "5px 8px", cursor: "pointer", color: COLORS.paper, display: "flex", alignItems: "center" }}
+            >
+              <LogOut size={14} />
+            </button>
             <div className="mono" style={{ fontSize: 11, color: saveState === "saving" ? "#C9A227" : "#8FA98F" }}>
               {saveState === "saving" ? "שומר…" : loaded ? "נשמר" : ""}
             </div>
@@ -224,57 +578,198 @@ export default function App() {
       </div>
 
       {/* Tabs */}
-      <div style={{ background: COLORS.paperDeep, borderBottom: `1px solid ${COLORS.border}` }}>
-        <div className="tabs-inner" style={{ maxWidth: 880, margin: "0 auto", display: "flex" }}>
-          {[
-            { id: "events", label: "אירועים", icon: CalendarDays },
-            { id: "employees", label: "עובדים", icon: Users },
-            { id: "summary", label: "סיכום חודשי", icon: FileBarChart },
-          ].map((t) => (
-            <button
-              key={t.id}
-              onClick={() => setTab(t.id)}
-              style={{
-                display: "flex", alignItems: "center", gap: 6,
-                padding: "12px 18px", background: "none", border: "none", cursor: "pointer",
-                borderBottom: tab === t.id ? `3px solid ${COLORS.brass}` : "3px solid transparent",
-                color: tab === t.id ? COLORS.text : COLORS.muted,
-                fontWeight: tab === t.id ? 700 : 600, fontSize: 14,
-              }}
-            >
-              <t.icon size={16} />
-              {t.label}
-            </button>
-          ))}
+      {!showProfile && (
+        <div style={{ background: COLORS.paperDeep, borderBottom: `1px solid ${COLORS.border}` }}>
+          <div className="tabs-inner" style={{ maxWidth: 880, margin: "0 auto", display: "flex" }}>
+            {[
+              { id: "events", label: "אירועים", icon: CalendarDays },
+              { id: "employees", label: "עובדים", icon: Users },
+              { id: "summary", label: "סיכום חודשי", icon: FileBarChart },
+            ].map((t) => (
+              <button
+                key={t.id}
+                onClick={() => setTab(t.id)}
+                style={{
+                  display: "flex", alignItems: "center", gap: 6,
+                  padding: "12px 18px", background: "none", border: "none", cursor: "pointer",
+                  borderBottom: tab === t.id ? `3px solid ${COLORS.brass}` : "3px solid transparent",
+                  color: tab === t.id ? COLORS.text : COLORS.muted,
+                  fontWeight: tab === t.id ? 700 : 600, fontSize: 14,
+                }}
+              >
+                <t.icon size={16} />
+                {t.label}
+              </button>
+            ))}
+          </div>
         </div>
-      </div>
+      )}
 
       <div style={{ maxWidth: 880, margin: "0 auto", padding: "24px 20px 60px" }}>
-        {tab === "employees" && (
-          <EmployeesTab
-            employees={data.employees}
-            onAdd={addEmployee}
-            onRemove={removeEmployee}
-            onUpdate={updateEmployee}
+        {showProfile ? (
+          <ProfilePage
+            session={session}
+            onUpdateSession={onUpdateSession}
+            onBack={() => setShowProfile(false)}
+            onNameChanged={(newName) => {
+              if (session.employeeId) updateEmployee(session.employeeId, { name: newName });
+            }}
           />
+        ) : (
+          <>
+            {tab === "employees" && (
+              <EmployeesTab
+                employees={data.employees}
+                onAdd={addEmployee}
+                onRemove={removeEmployee}
+                onUpdate={updateEmployee}
+                isAdmin={isAdmin}
+                rates={rates}
+                onSetRate={updateRate}
+              />
+            )}
+            {tab === "events" && (
+              <EventsTab
+                events={data.events}
+                employees={data.employees}
+                activeEvent={activeEvent}
+                setActiveEventId={setActiveEventId}
+                onAddEvent={addEvent}
+                onRemoveEvent={removeEvent}
+                onUpdateEvent={updateEvent}
+                onAddRecord={addRecord}
+                onUpdateRecord={updateRecord}
+                onRemoveRecord={removeRecord}
+                isAdmin={isAdmin}
+                session={session}
+              />
+            )}
+            {tab === "summary" && <SummaryTab events={data.events} employees={data.employees} isAdmin={isAdmin} session={session} rates={rates} />}
+          </>
         )}
-        {tab === "events" && (
-          <EventsTab
-            events={data.events}
-            employees={data.employees}
-            activeEvent={activeEvent}
-            setActiveEventId={setActiveEventId}
-            onAddEvent={addEvent}
-            onRemoveEvent={removeEvent}
-            onUpdateEvent={updateEvent}
-            onAddRecord={addRecord}
-            onUpdateRecord={updateRecord}
-            onRemoveRecord={removeRecord}
-            currentUserId={currentUserId}
-          />
-        )}
-        {tab === "summary" && <SummaryTab events={data.events} employees={data.employees} />}
       </div>
+    </div>
+  );
+}
+
+// Personal page: reachable via the header icon once logged in. Lets the
+// user change their own password (must re-enter the current one) and edit
+// their display name + bank details. All changes are persisted to Firestore.
+function ProfilePage({ session, onUpdateSession, onBack, onNameChanged }) {
+  const [fullName, setFullName] = useState(session.fullName || "");
+  const [phone, setPhone] = useState(session.phone || "");
+  const [bankNumber, setBankNumber] = useState(session.bankDetails?.bankNumber || "");
+  const [branchNumber, setBranchNumber] = useState(session.bankDetails?.branchNumber || "");
+  const [accountNumber, setAccountNumber] = useState(session.bankDetails?.accountNumber || "");
+  const [profileError, setProfileError] = useState("");
+  const [profileSaved, setProfileSaved] = useState(false);
+  const [profileBusy, setProfileBusy] = useState(false);
+
+  const [oldPassword, setOldPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [pwError, setPwError] = useState("");
+  const [pwSaved, setPwSaved] = useState(false);
+  const [pwBusy, setPwBusy] = useState(false);
+
+  const saveProfile = async () => {
+    setProfileError("");
+    setProfileSaved(false);
+    setProfileBusy(true);
+    try {
+      const updated = await updateUserProfile(session.username, {
+        fullName,
+        phone,
+        bankDetails: { bankNumber, branchNumber, accountNumber },
+      });
+      onUpdateSession(updated);
+      onNameChanged(updated.fullName);
+      setProfileSaved(true);
+    } catch (e) {
+      setProfileError(e.message || "שגיאה בשמירת הפרטים");
+    } finally {
+      setProfileBusy(false);
+    }
+  };
+
+  const savePassword = async () => {
+    setPwError("");
+    setPwSaved(false);
+    if (newPassword !== confirmPassword) {
+      setPwError("הסיסמאות החדשות אינן תואמות");
+      return;
+    }
+    setPwBusy(true);
+    try {
+      await changePassword(session.username, oldPassword, newPassword);
+      setOldPassword("");
+      setNewPassword("");
+      setConfirmPassword("");
+      setPwSaved(true);
+    } catch (e) {
+      setPwError(e.message || "שגיאה בשינוי הסיסמה");
+    } finally {
+      setPwBusy(false);
+    }
+  };
+
+  return (
+    <div style={{ maxWidth: 460, margin: "0 auto" }}>
+      <button
+        onClick={onBack}
+        style={{ display: "flex", alignItems: "center", gap: 6, background: "none", border: "none", color: COLORS.muted, fontSize: 13, cursor: "pointer", marginBottom: 16, padding: 0 }}
+      >
+        <ArrowRight size={15} /> חזרה
+      </button>
+
+      <div style={{ fontWeight: 700, fontSize: 18, marginBottom: 16 }}>האזור האישי</div>
+
+      <Card style={{ marginBottom: 20 }}>
+        <div style={{ fontWeight: 700, marginBottom: 12, fontSize: 15 }}>פרטים אישיים ופרטי בנק</div>
+        <ErrorMsg text={profileError} />
+        {profileSaved && <div style={{ color: COLORS.green, fontSize: 12.5, marginBottom: 10 }}>הפרטים נשמרו בהצלחה</div>}
+        <FieldInput placeholder="שם מלא" value={fullName} onChange={(e) => setFullName(e.target.value)} />
+        <FieldInput
+          placeholder="מספר טלפון (לדוגמה 0501234567)"
+          value={phone}
+          onChange={(e) => setPhone(e.target.value)}
+          inputMode="tel"
+        />
+        <FieldInput
+          placeholder="מספר בנק (1-2 ספרות)"
+          value={bankNumber}
+          onChange={(e) => setBankNumber(e.target.value)}
+          inputMode="numeric"
+          maxLength={2}
+        />
+        <FieldInput
+          placeholder="מספר סניף"
+          value={branchNumber}
+          onChange={(e) => setBranchNumber(e.target.value)}
+          inputMode="numeric"
+        />
+        <FieldInput
+          placeholder="מספר חשבון"
+          value={accountNumber}
+          onChange={(e) => setAccountNumber(e.target.value)}
+          inputMode="numeric"
+        />
+        <Btn variant="brass" onClick={saveProfile}>
+          {profileBusy ? "שומר/ת…" : "שמירת פרטים"}
+        </Btn>
+      </Card>
+
+      <Card>
+        <div style={{ fontWeight: 700, marginBottom: 12, fontSize: 15 }}>שינוי סיסמה</div>
+        <ErrorMsg text={pwError} />
+        {pwSaved && <div style={{ color: COLORS.green, fontSize: 12.5, marginBottom: 10 }}>הסיסמה עודכנה בהצלחה</div>}
+        <FieldInput placeholder="סיסמה נוכחית" type="password" value={oldPassword} onChange={(e) => setOldPassword(e.target.value)} />
+        <FieldInput placeholder="סיסמה חדשה" type="password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} />
+        <FieldInput placeholder="אימות סיסמה חדשה" type="password" value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} onKeyDown={(e) => e.key === "Enter" && savePassword()} />
+        <Btn variant="brass" onClick={savePassword}>
+          {pwBusy ? "מעדכן/ת…" : "עדכון סיסמה"}
+        </Btn>
+      </Card>
     </div>
   );
 }
@@ -307,48 +802,63 @@ function Btn({ children, onClick, variant = "primary", small, style }) {
   );
 }
 
-function EmployeesTab({ employees, onAdd, onRemove, onUpdate }) {
+function EmployeesTab({ employees, onAdd, onRemove, onUpdate, isAdmin, rates, onSetRate }) {
   const [name, setName] = useState("");
   const [rate, setRate] = useState("");
 
   return (
     <div>
-      <Card style={{ marginBottom: 20 }}>
-        <div style={{ fontWeight: 700, marginBottom: 12 }}>הוספת עובד</div>
-        <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
-          <input
-            placeholder="שם העובד"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            style={{ flex: 2, minWidth: 160, padding: "8px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7 }}
-          />
-          <input
-            placeholder="תעריף לשעה (לא חובה)"
-            type="number"
-            value={rate}
-            onChange={(e) => setRate(e.target.value)}
-            style={{ flex: 1, minWidth: 140, padding: "8px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7 }}
-          />
-          <Btn
-            variant="brass"
-            onClick={() => {
-              if (!name.trim()) return;
-              onAdd(name.trim(), rate ? Number(rate) : null);
-              setName("");
-              setRate("");
-            }}
-          >
-            <Plus size={15} /> הוסף
-          </Btn>
-        </div>
-      </Card>
+      {isAdmin && (
+        <Card style={{ marginBottom: 20 }}>
+          <div style={{ fontWeight: 700, marginBottom: 12 }}>הוספת עובד</div>
+          <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+            <input
+              placeholder="שם העובד"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              style={{ flex: 2, minWidth: 160, padding: "8px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7 }}
+            />
+            <input
+              placeholder="תעריף לשעה (לא חובה)"
+              type="number"
+              value={rate}
+              onChange={(e) => setRate(e.target.value)}
+              style={{ flex: 1, minWidth: 140, padding: "8px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7 }}
+            />
+            <Btn
+              variant="brass"
+              onClick={() => {
+                if (!name.trim()) return;
+                onAdd(name.trim(), rate ? Number(rate) : null);
+                setName("");
+                setRate("");
+              }}
+            >
+              <Plus size={15} /> הוסף
+            </Btn>
+          </div>
+        </Card>
+      )}
 
       {employees.length === 0 ? (
-        <EmptyState text="עדיין אין עובדים. הוסיפי את העובד הראשון למעלה." />
-      ) : (
+        <EmptyState text="עדיין אין עובדים." />
+      ) : isAdmin ? (
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           {employees.map((emp) => (
-            <EmployeeRow key={emp.id} emp={emp} onRemove={() => onRemove(emp.id)} onUpdate={(patch) => onUpdate(emp.id, patch)} />
+            <EmployeeRow
+              key={emp.id}
+              emp={emp}
+              rate={rates[emp.id] ?? null}
+              onRemove={() => onRemove(emp.id)}
+              onUpdate={(patch) => onUpdate(emp.id, patch)}
+              onSetRate={(r) => onSetRate(emp.id, r)}
+            />
+          ))}
+        </div>
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          {employees.map((emp) => (
+            <Card key={emp.id} style={{ padding: "12px 16px", fontWeight: 700 }}>{emp.name}</Card>
           ))}
         </div>
       )}
@@ -356,29 +866,37 @@ function EmployeesTab({ employees, onAdd, onRemove, onUpdate }) {
   );
 }
 
-function EmployeeRow({ emp, onRemove, onUpdate }) {
+function EmployeeRow({ emp, rate, onRemove, onUpdate, onSetRate }) {
   const [editing, setEditing] = useState(false);
   const [name, setName] = useState(emp.name);
-  const [rate, setRate] = useState(emp.rate ?? "");
+  const [rateInput, setRateInput] = useState(rate ?? "");
 
   return (
     <Card style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "12px 16px" }}>
       {editing ? (
         <div style={{ display: "flex", gap: 8, flex: 1 }}>
           <input value={name} onChange={(e) => setName(e.target.value)} style={{ flex: 1, padding: "6px 8px", border: `1px solid ${COLORS.border}`, borderRadius: 6 }} />
-          <input type="number" value={rate} onChange={(e) => setRate(e.target.value)} placeholder="תעריף" style={{ width: 100, padding: "6px 8px", border: `1px solid ${COLORS.border}`, borderRadius: 6 }} />
+          <input type="number" value={rateInput} onChange={(e) => setRateInput(e.target.value)} placeholder="תעריף" style={{ width: 100, padding: "6px 8px", border: `1px solid ${COLORS.border}`, borderRadius: 6 }} />
         </div>
       ) : (
         <div>
           <div style={{ fontWeight: 700 }}>{emp.name}</div>
           <div style={{ fontSize: 12.5, color: COLORS.muted }} className="mono">
-            {emp.rate ? `₪${emp.rate} לשעה` : "ללא תעריף"}
+            {rate ? `₪${rate} לשעה` : "ללא תעריף"}
           </div>
         </div>
       )}
       <div style={{ display: "flex", gap: 6 }}>
         {editing ? (
-          <Btn small variant="green" onClick={() => { onUpdate({ name, rate: rate ? Number(rate) : null }); setEditing(false); }}>
+          <Btn
+            small
+            variant="green"
+            onClick={() => {
+              onUpdate({ name });
+              onSetRate(rateInput ? Number(rateInput) : null);
+              setEditing(false);
+            }}
+          >
             <Check size={13} />
           </Btn>
         ) : (
@@ -402,41 +920,45 @@ function EmptyState({ text }) {
   );
 }
 
-function EventsTab({ events, employees, activeEvent, setActiveEventId, onAddEvent, onRemoveEvent, onUpdateEvent, onAddRecord, onUpdateRecord, onRemoveRecord, currentUserId }) {
+function EventsTab({ events, employees, activeEvent, setActiveEventId, onAddEvent, onRemoveEvent, onUpdateEvent, onAddRecord, onUpdateRecord, onRemoveRecord, isAdmin, session }) {
   const [name, setName] = useState("");
   const [date, setDate] = useState(todayISO());
   const [addingEmp, setAddingEmp] = useState("");
-  const currentUser = employees.find((e) => e.id === currentUserId) || null;
+  const myEmployee = employees.find((e) => e.id === session.employeeId) || null;
 
   return (
-    <div className="events-grid">
+    <div>
+      {!isAdmin && <TaxReminderBanner />}
+      <div className="events-grid">
       <div>
-        <Card style={{ marginBottom: 14 }}>
-          <div style={{ fontWeight: 700, marginBottom: 10, fontSize: 14 }}>אירוע חדש</div>
-          <input
-            placeholder="שם האירוע"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            style={{ width: "100%", padding: "8px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7, marginBottom: 8, boxSizing: "border-box" }}
-          />
-          <input
-            type="date"
-            value={date}
-            onChange={(e) => setDate(e.target.value)}
-            style={{ width: "100%", padding: "8px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7, marginBottom: 10, boxSizing: "border-box" }}
-          />
-          <Btn
-            variant="brass"
-            style={{ width: "100%", justifyContent: "center" }}
-            onClick={() => {
-              if (!name.trim()) return;
-              onAddEvent(name.trim(), date);
-              setName("");
-            }}
-          >
-            <Plus size={15} /> צור אירוע
-          </Btn>
-        </Card>
+        {isAdmin && (
+          <Card style={{ marginBottom: 14 }}>
+            <div style={{ fontWeight: 700, marginBottom: 10, fontSize: 14 }}>אירוע חדש</div>
+            <input
+              placeholder="שם האירוע"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              style={{ width: "100%", padding: "8px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7, marginBottom: 8, boxSizing: "border-box" }}
+            />
+            <input
+              type="date"
+              value={date}
+              onChange={(e) => setDate(e.target.value)}
+              style={{ width: "100%", padding: "8px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7, marginBottom: 10, boxSizing: "border-box" }}
+            />
+            <Btn
+              variant="brass"
+              style={{ width: "100%", justifyContent: "center" }}
+              onClick={() => {
+                if (!name.trim()) return;
+                onAddEvent(name.trim(), date);
+                setName("");
+              }}
+            >
+              <Plus size={15} /> צור אירוע
+            </Btn>
+          </Card>
+        )}
 
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           {events.map((ev) => (
@@ -451,7 +973,9 @@ function EventsTab({ events, employees, activeEvent, setActiveEventId, onAddEven
               }}
             >
               <div style={{ fontWeight: 700, fontSize: 13.5 }}>{ev.name}</div>
-              <div className="mono" style={{ fontSize: 11.5, opacity: 0.75 }}>{fmtDate(ev.date)} · {ev.records.length} עובדים</div>
+              <div className="mono" style={{ fontSize: 11.5, opacity: 0.75 }}>
+                {fmtDate(ev.date)} · {ev.records.length} עובדים
+              </div>
             </div>
           ))}
         </div>
@@ -459,7 +983,7 @@ function EventsTab({ events, employees, activeEvent, setActiveEventId, onAddEven
 
       <div>
         {!activeEvent ? (
-          <EmptyState text="בחרי אירוע מהרשימה, או צרי אירוע חדש." />
+          <EmptyState text="בחרי אירוע מהרשימה." />
         ) : (
           <Card className="punch-card">
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 14, borderBottom: `1px dashed ${COLORS.border}`, paddingBottom: 12 }}>
@@ -467,92 +991,215 @@ function EventsTab({ events, employees, activeEvent, setActiveEventId, onAddEven
                 <div style={{ fontWeight: 700, fontSize: 17 }}>{activeEvent.name}</div>
                 <div className="mono" style={{ fontSize: 12, color: COLORS.muted }}>{fmtDate(activeEvent.date)}</div>
               </div>
-              <Btn small variant="danger" onClick={() => onRemoveEvent(activeEvent.id)}>
-                <Trash2 size={13} /> מחק אירוע
-              </Btn>
+              {isAdmin && (
+                <Btn small variant="danger" onClick={() => onRemoveEvent(activeEvent.id)}>
+                  <Trash2 size={13} /> מחק אירוע
+                </Btn>
+              )}
             </div>
 
-            {currentUser && (
+            {myEmployee && (
               <QuickClock
                 event={activeEvent}
-                employee={currentUser}
+                employee={myEmployee}
                 onAddRecord={onAddRecord}
                 onUpdateRecord={onUpdateRecord}
+                onRemoveRecord={onRemoveRecord}
               />
             )}
 
-            <div style={{ display: "flex", gap: 8, marginBottom: 16 }}>
-              <select
-                value={addingEmp}
-                onChange={(e) => setAddingEmp(e.target.value)}
-                style={{ flex: 1, padding: "8px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7 }}
-              >
-                <option value="">הוסף עובד לאירוע…</option>
-                {employees.map((e) => (
-                  <option key={e.id} value={e.id}>{e.name}</option>
-                ))}
-              </select>
-              <Btn
-                variant="green"
-                onClick={() => {
-                  if (!addingEmp) return;
-                  onAddRecord(activeEvent.id, addingEmp);
-                  setAddingEmp("");
-                }}
-              >
-                <Plus size={15} />
-              </Btn>
-            </div>
+            {!isAdmin && <ParticipantsList event={activeEvent} employees={employees} />}
 
-            {activeEvent.records.length === 0 ? (
-              <EmptyState text="אין עדיין עובדים באירוע זה." />
-            ) : (
-              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                {activeEvent.records.map((rec) => (
-                  <RecordRow
-                    key={rec.id}
-                    rec={rec}
-                    employee={employees.find((e) => e.id === rec.employeeId)}
-                    onUpdate={(patch) => onUpdateRecord(activeEvent.id, rec.id, patch)}
-                    onRemove={() => onRemoveRecord(activeEvent.id, rec.id)}
-                  />
-                ))}
-              </div>
+            {isAdmin && (
+              <>
+                <div style={{ display: "flex", gap: 8, marginBottom: 16 }}>
+                  <select
+                    value={addingEmp}
+                    onChange={(e) => setAddingEmp(e.target.value)}
+                    style={{ flex: 1, padding: "8px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7 }}
+                  >
+                    <option value="">הוסף עובד לאירוע…</option>
+                    {employees.map((e) => (
+                      <option key={e.id} value={e.id}>{e.name}</option>
+                    ))}
+                  </select>
+                  <Btn
+                    variant="green"
+                    onClick={() => {
+                      if (!addingEmp) return;
+                      onAddRecord(activeEvent.id, addingEmp);
+                      setAddingEmp("");
+                    }}
+                  >
+                    <Plus size={15} />
+                  </Btn>
+                </div>
+
+                {activeEvent.records.length === 0 ? (
+                  <EmptyState text="אין עדיין עובדים באירוע זה." />
+                ) : (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                    {activeEvent.records.map((rec) => (
+                      <RecordRow
+                        key={rec.id}
+                        rec={rec}
+                        employee={employees.find((e) => e.id === rec.employeeId)}
+                        onUpdate={(patch) => onUpdateRecord(activeEvent.id, rec.id, patch)}
+                        onRemove={() => onRemoveRecord(activeEvent.id, rec.id)}
+                      />
+                    ))}
+                  </div>
+                )}
+              </>
             )}
           </Card>
         )}
+      </div>
       </div>
     </div>
   );
 }
 
-function QuickClock({ event, employee, onAddRecord, onUpdateRecord }) {
-  // find this employee's open (not-yet-clocked-out) record in this event, else their latest record
-  const myRecords = event.records.filter((r) => r.employeeId === employee.id);
-  const openRecord = myRecords.find((r) => r.checkIn && !r.checkOut && r.manualHours == null);
-  const lastRecord = myRecords[myRecords.length - 1];
+function TaxReminderBanner() {
+  return (
+    <div
+      style={{
+        background: "#FBEFD4",
+        border: `1px solid ${COLORS.brass}`,
+        borderRight: `4px solid ${COLORS.brass}`,
+        borderRadius: 8,
+        padding: "12px 14px",
+        marginBottom: 16,
+        fontSize: 13.5,
+        lineHeight: 1.6,
+        color: COLORS.text,
+      }}
+    >
+      <div style={{ fontWeight: 700, marginBottom: 4 }}>
+        חשוב! לוודא שמילאתם 101
+      </div>
+      <div>
+        לסמן שאתם עובד יומי ושאין לכם עבודה נוספת או לשלוח את תיאום המס שלכם על מנת להוציא לכם תלוש (עדי 0543466626)
+      </div>
+      <a
+        href="https://tpz.link/zy46h"
+        target="_blank"
+        rel="noopener noreferrer"
+        style={{ color: COLORS.brassDark, fontWeight: 700, textDecoration: "underline", display: "inline-block", marginTop: 6 }}
+      >
+        https://tpz.link/zy46h
+      </a>
+    </div>
+  );
+}
 
-  let status, action;
-  if (openRecord) {
-    status = { text: `רשומ/ה בכניסה מ־${openRecord.checkIn}`, color: COLORS.green };
-    action = { label: "סיום עבודה — יציאה", variant: "danger", onClick: () => onUpdateRecord(event.id, openRecord.id, { checkOut: nowTimeStr() }) };
-  } else if (lastRecord && lastRecord.checkOut) {
-    status = { text: `סיימת היום: ${recordHours(lastRecord).toFixed(2)} שעות`, color: COLORS.muted };
-    action = { label: "התחלת עבודה נוספת — כניסה", variant: "green", onClick: () => onAddRecord(event.id, employee.id, true) };
-  } else {
-    status = { text: "עדיין לא נרשמת לאירוע זה", color: COLORS.muted };
-    action = { label: "כניסה עכשיו", variant: "green", onClick: () => onAddRecord(event.id, employee.id, true) };
+function QuickClock({ event, employee, onAddRecord, onUpdateRecord, onRemoveRecord }) {
+  const myRecord = event.records.find((r) => r.employeeId === employee.id) || null;
+
+  if (!myRecord) {
+    return (
+      <div style={{ background: COLORS.paperDeep, border: `1px solid ${COLORS.border}`, borderRadius: 9, padding: "14px 16px", marginBottom: 16, display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
+        <div>
+          <div style={{ fontWeight: 700, fontSize: 14 }}>שלום {employee.name} 👋</div>
+          <div className="mono" style={{ fontSize: 12, color: COLORS.muted }}>עדיין לא הצטרפת לאירוע זה</div>
+        </div>
+        <Btn variant="green" onClick={() => onAddRecord(event.id, employee.id)}>
+          <LogIn size={15} /> הצטרפות לאירוע
+        </Btn>
+      </div>
+    );
   }
 
+  const checkedIn = !!myRecord.checkIn;
+  const checkedOut = !!myRecord.checkOut;
+
+  const statusText = checkedOut
+    ? `סיימת: ${recordHours(myRecord).toFixed(2)} שעות`
+    : checkedIn
+    ? `רשומ/ה בכניסה מ־${myRecord.checkIn}`
+    : "הצטרפת לאירוע — עכשיו צריך לרשום כניסה";
+  const statusColor = checkedOut ? COLORS.muted : checkedIn ? COLORS.green : COLORS.muted;
+
   return (
-    <div style={{ background: COLORS.paperDeep, border: `1px solid ${COLORS.border}`, borderRadius: 9, padding: "14px 16px", marginBottom: 16, display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
-      <div>
-        <div style={{ fontWeight: 700, fontSize: 14 }}>שלום {employee.name} 👋</div>
-        <div className="mono" style={{ fontSize: 12, color: status.color }}>{status.text}</div>
+    <div style={{ background: COLORS.paperDeep, border: `1px solid ${COLORS.border}`, borderRadius: 9, padding: "14px 16px", marginBottom: 16 }}>
+      <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", flexWrap: "wrap", gap: 10, marginBottom: 12 }}>
+        <div>
+          <div style={{ fontWeight: 700, fontSize: 14 }}>שלום {employee.name} 👋</div>
+          <div className="mono" style={{ fontSize: 12, color: statusColor }}>{statusText}</div>
+        </div>
+        {!checkedIn && (
+          <button
+            onClick={() => onRemoveRecord(event.id, myRecord.id)}
+            style={{ fontSize: 12, color: COLORS.rust, background: "none", border: "none", textDecoration: "underline", cursor: "pointer" }}
+          >
+            עזיבת האירוע
+          </button>
+        )}
       </div>
-      <Btn variant={action.variant} onClick={action.onClick}>
-        {action.variant === "danger" ? <LogOut size={15} /> : <LogIn size={15} />} {action.label}
-      </Btn>
+      <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+        <TimeButton
+          label="שעת כניסה"
+          time={myRecord.checkIn}
+          enabled={!checkedIn}
+          color="green"
+          onClick={() => onUpdateRecord(event.id, myRecord.id, { checkIn: nowTimeStr() })}
+        />
+        <TimeButton
+          label="שעת יציאה"
+          time={myRecord.checkOut}
+          enabled={checkedIn && !checkedOut}
+          color="red"
+          onClick={() => onUpdateRecord(event.id, myRecord.id, { checkOut: nowTimeStr() })}
+        />
+      </div>
+    </div>
+  );
+}
+
+function TimeButton({ label, time, enabled, color, onClick }) {
+  const activeStyle = color === "green"
+    ? { background: COLORS.green, color: "#fff" }
+    : { background: COLORS.rust, color: "#fff" };
+  const disabledStyle = { background: "#DCD5C4", color: "#A39C8C" };
+
+  return (
+    <div style={{ flex: 1, minWidth: 160, display: "flex", alignItems: "center", gap: 8, background: "#fff", border: `1px solid ${COLORS.border}`, borderRadius: 8, padding: "8px 10px" }}>
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ fontSize: 11, color: COLORS.muted }}>{label}</div>
+        <div className="mono" style={{ fontSize: 14, fontWeight: 700 }}>{time || "—"}</div>
+      </div>
+      <button
+        onClick={enabled ? onClick : undefined}
+        disabled={!enabled}
+        style={{
+          border: "none", borderRadius: 7, fontWeight: 700, fontSize: 12.5,
+          padding: "9px 14px", cursor: enabled ? "pointer" : "default", flexShrink: 0,
+          ...(enabled ? activeStyle : disabledStyle),
+        }}
+      >
+        עכשיו
+      </button>
+    </div>
+  );
+}
+
+function ParticipantsList({ event, employees }) {
+  if (!event.records.length) {
+    return <div style={{ fontSize: 12.5, color: COLORS.muted, marginBottom: 16 }}>עדיין אין עובדים שהצטרפו לאירוע זה.</div>;
+  }
+  return (
+    <div style={{ marginBottom: 16 }}>
+      <div style={{ fontWeight: 700, fontSize: 12.5, color: COLORS.muted, marginBottom: 8 }}>עובדים שהצטרפו לאירוע</div>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+        {event.records.map((r) => {
+          const emp = employees.find((e) => e.id === r.employeeId);
+          return (
+            <span key={r.id} style={{ background: "#fff", border: `1px solid ${COLORS.border}`, borderRadius: 20, padding: "6px 14px", fontSize: 13, fontWeight: 600 }}>
+              {emp?.name || "עובד שהוסר"}
+            </span>
+          );
+        })}
+      </div>
     </div>
   );
 }
@@ -628,7 +1275,7 @@ function RecordRow({ rec, employee, onUpdate, onRemove }) {
   );
 }
 
-function SummaryTab({ events, employees }) {
+function SummaryTab({ events, employees, isAdmin, session, rates }) {
   const months = useMemo(() => {
     const set = new Set(events.map((e) => monthKey(e.date)));
     return Array.from(set).sort().reverse();
@@ -658,12 +1305,17 @@ function SummaryTab({ events, employees }) {
     return map;
   }, [monthEvents]);
 
-  const totalHours = Object.values(perEmployee).reduce((s, v) => s + v.hours, 0);
-  const totalPay = employees.reduce((s, emp) => {
-    const rec = perEmployee[emp.id];
-    if (!rec || !emp.rate) return s;
-    return s + rec.hours * emp.rate;
-  }, 0);
+  const visibleEmployees = isAdmin ? employees : employees.filter((e) => e.id === session.employeeId);
+
+  const totalHours = visibleEmployees.reduce((s, emp) => s + (perEmployee[emp.id]?.hours || 0), 0);
+  const totalPay = isAdmin
+    ? employees.reduce((s, emp) => {
+        const rec = perEmployee[emp.id];
+        const rate = rates?.[emp.id];
+        if (!rec || !rate) return s;
+        return s + rec.hours * rate;
+      }, 0)
+    : 0;
 
   return (
     <div>
@@ -682,19 +1334,19 @@ function SummaryTab({ events, employees }) {
           </select>
         </div>
         <div className="mono" style={{ fontSize: 13, color: COLORS.muted }}>
-          {monthEvents.length} {monthEvents.length === 1 ? "יום אירוע" : "ימי אירועים"} · סה"כ {totalHours.toFixed(2)} שעות{totalPay > 0 ? ` · ₪${totalPay.toFixed(0)}` : ""}
+          {monthEvents.length} {monthEvents.length === 1 ? "יום אירוע" : "ימי אירועים"} · סה"כ {totalHours.toFixed(2)} שעות{isAdmin && totalPay > 0 ? ` · ₪${totalPay.toFixed(0)}` : ""}
         </div>
       </Card>
 
-      {employees.length === 0 || Object.keys(perEmployee).length === 0 ? (
+      {visibleEmployees.length === 0 || visibleEmployees.every((emp) => !perEmployee[emp.id]) ? (
         <EmptyState text="אין נתונים לחודש זה עדיין." />
       ) : (
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          {employees
+          {visibleEmployees
             .filter((emp) => perEmployee[emp.id])
             .sort((a, b) => perEmployee[b.id].hours - perEmployee[a.id].hours)
             .map((emp) => (
-              <SummaryRow key={emp.id} employee={emp} data={perEmployee[emp.id]} />
+              <SummaryRow key={emp.id} employee={emp} data={perEmployee[emp.id]} showPay={isAdmin} rate={rates?.[emp.id]} />
             ))}
         </div>
       )}
@@ -702,9 +1354,9 @@ function SummaryTab({ events, employees }) {
   );
 }
 
-function SummaryRow({ employee, data }) {
+function SummaryRow({ employee, data, showPay, rate }) {
   const [open, setOpen] = useState(false);
-  const pay = employee.rate ? data.hours * employee.rate : null;
+  const pay = showPay && rate ? data.hours * rate : null;
   const avgPerDay = data.dayCount ? data.hours / data.dayCount : 0;
 
   return (

@@ -1,10 +1,30 @@
-import { db } from "./firebase";
+import { db, ensureAuthed, auth } from "./firebase";
 import { doc, getDoc, setDoc, updateDoc } from "firebase/firestore";
 
 const INVITE_CODE = "CHAPLIN26";
 const DEFAULT_PASSWORD = "1234"; // new users get this, then must change it on first login
 const ADMIN_USERNAME = "chaplin";
 const ADMIN_DEFAULT_PASSWORD = "chaplin04";
+
+// 3-40 chars: Hebrew/English letters, digits, dot, dash, underscore.
+// (This is used as a Firestore document id, so we keep it to safe characters.)
+function isValidUsername(u) {
+  return /^[A-Za-z0-9\u0590-\u05FF_.-]{3,40}$/.test(u) && u !== "." && u !== "..";
+}
+
+// Accepts either a local (shortened) number starting with 0, e.g. 0501234567,
+// or an international number with a country prefix, e.g. +972501234567.
+function normalizePhone(raw) {
+  const trimmed = (raw || "").trim();
+  const hasPlus = trimmed.startsWith("+");
+  const digits = trimmed.replace(/\D/g, "");
+  return hasPlus ? `+${digits}` : digits;
+}
+
+function isValidPhone(normalized) {
+  if (normalized.startsWith("+")) return /^\+\d{7,15}$/.test(normalized);
+  return /^0\d{7,10}$/.test(normalized);
+}
 
 function uid() {
   return Math.random().toString(36).slice(2, 10);
@@ -26,8 +46,41 @@ async function hashPassword(password, salt) {
   return sha256Hex(`${salt}:${password}`);
 }
 
+// Writes a small profile keyed by the browser's anonymous Firebase-Auth uid.
+// Security rules use this to check "is the current request from an admin?" -
+// without it, rules would have no way to know who's asking.
+async function linkProfile(user) {
+  await ensureAuthed();
+  if (!auth.currentUser) return;
+  const ref = doc(db, "userProfiles", auth.currentUser.uid);
+  await setDoc(ref, {
+    username: user.username,
+    fullName: user.fullName,
+    role: user.role,
+    employeeId: user.employeeId,
+  });
+}
+
+// Validates and normalizes the three bank-detail fields. bankNumber is 1-2
+// digits; branchNumber and accountNumber are digit strings of any length.
+function normalizeBankDetails(bankDetails) {
+  const bankNumber = String(bankDetails?.bankNumber ?? "").trim();
+  const branchNumber = String(bankDetails?.branchNumber ?? "").trim();
+  const accountNumber = String(bankDetails?.accountNumber ?? "").trim();
+
+  if (!/^\d{1,2}$/.test(bankNumber)) throw new Error("מספר בנק חייב להכיל ספרה אחת או שתיים");
+  if (!/^\d+$/.test(branchNumber)) throw new Error("מספר סניף חייב להיות מספר");
+  if (!/^\d+$/.test(accountNumber)) throw new Error("מספר חשבון חייב להיות מספר");
+
+  return { bankNumber, branchNumber, accountNumber };
+}
+
 // Creates the default admin user once, if it doesn't exist yet.
+// NOTE: once Firestore rules are locked down (see the rules file), this will
+// no-op with a permission-denied error - that's expected. Create the admin
+// user once by hand in the Firestore console instead (see setup notes).
 export async function ensureAdminSeed() {
+  await ensureAuthed();
   const ref = doc(db, "users", ADMIN_USERNAME);
   const snap = await getDoc(ref);
   if (!snap.exists()) {
@@ -40,12 +93,16 @@ export async function ensureAdminSeed() {
       salt,
       hash,
       mustChangePassword: false,
+      profileComplete: true,
       employeeId: null,
+      phone: null,
+      bankDetails: null,
     });
   }
 }
 
 export async function loginUser(username, password) {
+  await ensureAuthed();
   const cleanUsername = username.trim();
   if (!cleanUsername || !password) throw new Error("יש למלא שם משתמש וסיסמה");
   const ref = doc(db, "users", cleanUsername);
@@ -54,40 +111,94 @@ export async function loginUser(username, password) {
   const u = snap.data();
   const hash = await hashPassword(password, u.salt);
   if (hash !== u.hash) throw new Error("שם משתמש או סיסמה שגויים");
+  await linkProfile(u);
   return u; // { username, fullName, role, mustChangePassword, employeeId }
 }
 
-// Registers a brand-new regular-user account. Returns the created user record
-// (including a fresh employeeId) so the caller can also add a matching
-// employee entry to the shared timeclock data.
-export async function registerUser(inviteCode, fullName) {
+// Registers a brand-new regular-user account using a chosen USERNAME (not
+// their full name). Full name, phone, and bank details are collected later,
+// via completeProfile(), right after the forced first password change.
+// Returns the created user record (including a fresh employeeId) so the
+// caller can also add a placeholder employee entry to the shared data.
+export async function registerUser(inviteCode, username) {
+  await ensureAuthed();
   if ((inviteCode || "").trim() !== INVITE_CODE) throw new Error("קוד הזמנה שגוי");
-  const cleanName = (fullName || "").trim();
-  if (!cleanName) throw new Error("יש להזין שם מלא");
-  if (!/^[\u0590-\u05FF\s'"-]+$/.test(cleanName)) throw new Error("יש להזין שם בעברית");
+  const cleanUsername = (username || "").trim();
+  if (!cleanUsername) throw new Error("יש להזין שם משתמש");
+  if (!isValidUsername(cleanUsername)) throw new Error("שם משתמש לא תקין (3-40 תווים: אותיות, ספרות, נקודה, מקף וקו תחתון)");
 
-  const username = cleanName;
-  const ref = doc(db, "users", username);
+  const ref = doc(db, "users", cleanUsername);
   const existing = await getDoc(ref);
-  if (existing.exists()) throw new Error("קיים כבר משתמש עם שם זה, נסה/י להוסיף שם משפחה נוסף או ראשי תיבות");
+  if (existing.exists()) throw new Error("שם המשתמש הזה כבר תפוס, נסה/י שם אחר");
 
   const salt = randomSaltHex();
   const hash = await hashPassword(DEFAULT_PASSWORD, salt);
   const employeeId = uid();
   const record = {
-    username,
-    fullName: cleanName,
+    username: cleanUsername,
+    fullName: cleanUsername, // placeholder display name until completeProfile() runs
     role: "user",
     salt,
     hash,
     mustChangePassword: true,
+    profileComplete: false,
     employeeId,
+    phone: null,
+    bankDetails: null,
   };
   await setDoc(ref, record);
+  await linkProfile(record);
   return record;
 }
 
+// Called once, right after the forced first password change, to collect the
+// user's full name, phone number, and bank details. Marks profileComplete.
+export async function completeProfile(username, { fullName, phone, bankDetails }) {
+  await ensureAuthed();
+  const cleanName = (fullName || "").trim();
+  if (!cleanName) throw new Error("יש להזין שם מלא");
+  if (!/^[\u0590-\u05FF\s'"-]+$/.test(cleanName)) throw new Error("יש להזין שם בעברית");
+  const cleanPhone = normalizePhone(phone);
+  if (!isValidPhone(cleanPhone)) throw new Error("מספר טלפון לא תקין (לדוגמה 0501234567 או ‎+972501234567‎)");
+  const cleanBankDetails = normalizeBankDetails(bankDetails);
+
+  const ref = doc(db, "users", username);
+  const snap = await getDoc(ref);
+  if (!snap.exists()) throw new Error("המשתמש לא נמצא");
+
+  const patch = { fullName: cleanName, phone: cleanPhone, bankDetails: cleanBankDetails, profileComplete: true };
+  await updateDoc(ref, patch);
+
+  const updated = { ...snap.data(), ...patch };
+  await linkProfile(updated);
+  return updated;
+}
+
+// Lets a logged-in user edit their own display name, phone, and bank details
+// from the personal page. Does NOT touch username/role/employeeId/password.
+export async function updateUserProfile(username, { fullName, phone, bankDetails }) {
+  await ensureAuthed();
+  const cleanName = (fullName || "").trim();
+  if (!cleanName) throw new Error("יש להזין שם מלא");
+  if (!/^[\u0590-\u05FF\s'"-]+$/.test(cleanName)) throw new Error("יש להזין שם בעברית");
+  const cleanPhone = normalizePhone(phone);
+  if (!isValidPhone(cleanPhone)) throw new Error("מספר טלפון לא תקין (לדוגמה 0501234567 או ‎+972501234567‎)");
+  const cleanBankDetails = normalizeBankDetails(bankDetails);
+
+  const ref = doc(db, "users", username);
+  const snap = await getDoc(ref);
+  if (!snap.exists()) throw new Error("המשתמש לא נמצא");
+
+  const patch = { fullName: cleanName, phone: cleanPhone, bankDetails: cleanBankDetails };
+  await updateDoc(ref, patch);
+
+  const updated = { ...snap.data(), ...patch };
+  await linkProfile(updated); // keep userProfiles.fullName in sync too
+  return updated;
+}
+
 export async function changePassword(username, oldPassword, newPassword) {
+  await ensureAuthed();
   if (!newPassword || newPassword.length < 4) throw new Error("הסיסמה החדשה חייבת להכיל לפחות 4 תווים");
   const ref = doc(db, "users", username);
   const snap = await getDoc(ref);
@@ -101,9 +212,13 @@ export async function changePassword(username, oldPassword, newPassword) {
 }
 
 export async function fetchUser(username) {
+  await ensureAuthed();
   const ref = doc(db, "users", username);
   const snap = await getDoc(ref);
-  return snap.exists() ? snap.data() : null;
+  if (!snap.exists()) return null;
+  const u = snap.data();
+  await linkProfile(u);
+  return u;
 }
 
 export const SESSION_KEY = "baristime-session-username";

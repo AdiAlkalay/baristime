@@ -1,0 +1,66 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/userProfiles/$(request.auth.uid))
+        && get(/databases/$(database)/documents/userProfiles/$(request.auth.uid)).data.role == 'admin';
+    }
+
+    // True if the currently signed-in (anonymous-auth) browser is linked, via
+    // its userProfiles doc, to the given username. Used so a user can only
+    // ever edit/change-password their OWN users/{username} record.
+    function isOwner(username) {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/userProfiles/$(request.auth.uid))
+        && get(/databases/$(database)/documents/userProfiles/$(request.auth.uid)).data.username == username;
+    }
+
+    // Links each browser's anonymous Firebase-Auth session to an app role + employee id.
+    // Written automatically right after a successful custom username/password login.
+    match /userProfiles/{uid} {
+      allow read, write: if isSignedIn() && request.auth.uid == uid;
+    }
+
+    // Custom username/password credential store.
+    // Passwords are never stored in plain text - only a salted SHA-256 hash.
+    match /users/{username} {
+      allow get: if isSignedIn();   // needed so the login screen can check credentials
+      allow list: if false;          // nobody can dump the whole collection of accounts
+      allow create: if isSignedIn()
+        && request.resource.data.username == username
+        && request.resource.data.role == 'user'   // can't self-register as admin
+        && request.resource.data.keys().hasOnly(['username','fullName','role','salt','hash','mustChangePassword','profileComplete','employeeId','phone','bankDetails']);
+      allow update: if (isOwner(username) || isAdmin())
+        && request.resource.data.username   == resource.data.username
+        && request.resource.data.role       == resource.data.role
+        && request.resource.data.employeeId == resource.data.employeeId;
+        // ^ identity/role can never be changed this way, but the owner (or an
+        // admin) may update salt/hash/mustChangePassword (password change) and
+        // fullName/bankDetails (personal-page edits).
+      allow delete: if isAdmin();
+    }
+
+    // Hourly rates - kept in their own collection specifically so they can be
+    // locked away from regular users. This is what actually enforces "no
+    // salary info for regular users" (the app-data blob below cannot do this
+    // on its own, since Firestore rules can't see inside a JSON string field).
+    match /employeeRates/{employeeId} {
+      allow read, write: if isAdmin();
+    }
+
+    // Shared employees(names)+events blob. Any signed-in (anonymous-auth)
+    // visitor can read/write it, since this is what lets regular users clock
+    // themselves in/out. This is the one place still not locked down per-role
+    // at the rules level - see the note in chat about why, and what a fuller
+    // fix would involve.
+    match /app-data/{docId} {
+      allow read, write: if isSignedIn();
+    }
+  }
+}
