@@ -1,0 +1,30 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    // These call across to Firestore's userProfiles/{uid} docs (the same
+    // identity link used by firestore.rules) to figure out who's asking.
+    function myUsername() {
+      return firestore.get(/databases/(default)/documents/userProfiles/$(request.auth.uid)).data.username;
+    }
+    function myRole() {
+      return firestore.get(/databases/(default)/documents/userProfiles/$(request.auth.uid)).data.role;
+    }
+    function isAdmin() {
+      return request.auth != null
+        && firestore.exists(/databases/(default)/documents/userProfiles/$(request.auth.uid))
+        && myRole() == 'admin';
+    }
+    function isOwner(username) {
+      return request.auth != null
+        && firestore.exists(/databases/(default)/documents/userProfiles/$(request.auth.uid))
+        && myUsername() == username;
+    }
+
+    // Each person's signed 101 tax form, at a fixed path per username.
+    // Only that person, or an admin, can upload/view/replace it.
+    match /form101/{username} {
+      allow read, write: if isAdmin() || isOwner(username);
+    }
+  }
+}

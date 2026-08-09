@@ -14,44 +14,67 @@ service cloud.firestore {
 
     // True if the currently signed-in (anonymous-auth) browser is linked, via
     // its userProfiles doc, to the given username. Used so a user can only
-    // ever edit/change-password their OWN users/{username} record.
+    // ever edit/change-password their OWN users/{username} record, or their
+    // own payrollInfo/{username} record.
     function isOwner(username) {
       return isSignedIn()
         && exists(/databases/$(database)/documents/userProfiles/$(request.auth.uid))
         && get(/databases/$(database)/documents/userProfiles/$(request.auth.uid)).data.username == username;
     }
 
-    // Links each browser's anonymous Firebase-Auth session to an app role + employee id.
-    // Written automatically right after a successful custom username/password login.
+    // Links each browser's anonymous Firebase-Auth session to an app identity
+    // (username/fullName/role/employeeId). Written automatically right after
+    // a successful custom username/password login. NEVER holds bank details
+    // or phone numbers.
     match /userProfiles/{uid} {
       allow read, write: if isSignedIn() && request.auth.uid == uid;
     }
 
     // Custom username/password credential store.
     // Passwords are never stored in plain text - only a salted SHA-256 hash.
+    // IMPORTANT: this document is readable-by-name by any signed-in visitor
+    // (needed for the login screen to check credentials before we know who
+    // they are) - so bank details and phone numbers must NEVER be stored
+    // here. They live in the separate, properly-restricted payrollInfo
+    // collection below instead.
     match /users/{username} {
       allow get: if isSignedIn();   // needed so the login screen can check credentials
       allow list: if false;          // nobody can dump the whole collection of accounts
       allow create: if isSignedIn()
         && request.resource.data.username == username
         && request.resource.data.role == 'user'   // can't self-register as admin
-        && request.resource.data.keys().hasOnly(['username','fullName','role','salt','hash','mustChangePassword','profileComplete','employeeId','phone','bankDetails']);
+        && request.resource.data.keys().hasOnly(['username','fullName','role','salt','hash','mustChangePassword','profileComplete','employeeId']);
       allow update: if (isOwner(username) || isAdmin())
         && request.resource.data.username   == resource.data.username
         && request.resource.data.role       == resource.data.role
-        && request.resource.data.employeeId == resource.data.employeeId;
-        // ^ identity/role can never be changed this way, but the owner (or an
-        // admin) may update salt/hash/mustChangePassword (password change) and
-        // fullName/bankDetails (personal-page edits).
+        && request.resource.data.employeeId == resource.data.employeeId
+        && !request.resource.data.keys().hasAny(['bankDetails','phone']);
+        // ^ identity/role can never be changed this way, bank/phone can never
+        // be written here at all, but the owner (or an admin) may update
+        // salt/hash/mustChangePassword (password change) and fullName/
+        // profileComplete (personal-page edits).
       allow delete: if isAdmin();
     }
 
+    // Phone + bank details, kept in their own collection specifically so they
+    // can be locked to "only that person, or an admin" - never exposed by a
+    // by-username lookup the way the users/ collection is.
+    match /payrollInfo/{username} {
+      allow read, write: if isOwner(username) || isAdmin();
+    }
+
     // Hourly rates - kept in their own collection specifically so they can be
-    // locked away from regular users. This is what actually enforces "no
-    // salary info for regular users" (the app-data blob below cannot do this
-    // on its own, since Firestore rules can't see inside a JSON string field).
+    // locked away from OTHER regular users (this is what enforces "no salary
+    // info about co-workers"). A person may read their own rate document
+    // (matched via their own userProfiles.employeeId) - needed so their
+    // browser can snapshot the current default rate onto a record the
+    // moment they join an event themselves. Only an admin can write.
     match /employeeRates/{employeeId} {
-      allow read, write: if isAdmin();
+      allow read: if isAdmin()
+        || (isSignedIn()
+            && exists(/databases/$(database)/documents/userProfiles/$(request.auth.uid))
+            && get(/databases/$(database)/documents/userProfiles/$(request.auth.uid)).data.employeeId == employeeId);
+      allow write: if isAdmin();
     }
 
     // Shared employees(names)+events blob. Any signed-in (anonymous-auth)

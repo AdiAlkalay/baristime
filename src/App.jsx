@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo, useCallback } from "react";
-import { Clock, Plus, Trash2, Users, CalendarDays, FileBarChart, X, LogIn, LogOut, Pencil, Check, ShieldCheck, UserCircle, ArrowRight } from "lucide-react";
-import { subscribeToData, saveData, addEmployeeToSharedData, updateEmployeeName, subscribeToRates, setEmployeeRate, ensureAuthed } from "./firebase";
-import { ensureAdminSeed, loginUser, registerUser, changePassword, completeProfile, updateUserProfile, fetchUser, SESSION_KEY } from "./auth";
+import { Clock, Plus, Trash2, Users, CalendarDays, FileBarChart, X, LogIn, LogOut, Pencil, Check, ShieldCheck, UserCircle, ArrowRight, Search, ArrowUpDown, Download, ChevronDown, ChevronUp, FileText, Upload } from "lucide-react";
+import { subscribeToData, saveData, addEmployeeToSharedData, updateEmployeeName, subscribeToRates, setEmployeeRate, fetchEmployeeRate, subscribeToPayrollInfo, uploadForm101File, ensureAuthed } from "./firebase";
+import { ensureAdminSeed, loginUser, registerUser, changePassword, completeProfile, updateUserProfile, fetchMyPayrollInfo, saveForm101, fetchUser, SESSION_KEY } from "./auth";
 import drbarLogo from "./assets/drbar.png";
 import chaplinLogo from "./assets/chaplin.png";
 import logoImg from "./assets/logo.png";
@@ -18,6 +18,10 @@ const COLORS = {
   muted: "#8A8171",
   border: "#DBD1B9",
 };
+
+const FONT_IMPORT = "@import url('https://fonts.googleapis.com/css2?family=Alef:wght@400;700&family=Suez+One&family=JetBrains+Mono:wght@500;700&display=swap');";
+const BODY_FONT = "'Alef','Segoe UI',sans-serif";
+const TITLE_FONT = "'Suez One','Alef','Segoe UI',serif";
 
 function uid() {
   return Math.random().toString(36).slice(2, 10);
@@ -50,6 +54,34 @@ function recordHours(rec) {
   return hoursBetween(rec.checkIn, rec.checkOut);
 }
 
+// Pay for one record. The worker's hourly rate (rec.hourlyRate) is always
+// present - snapshotted onto the record when created, or overridden by an
+// admin for that one event - and is NEVER re-derived from the employee's
+// live/current default rate. This is what keeps a later default-rate change
+// from retroactively changing pay on events someone already worked.
+//
+// Two payment shapes, per the actual business logic:
+// - "hourly" (no global amount): hours come from the clock (or manual entry),
+//   and pay = hours × rate.
+// - "global" (a fixed amount was assigned for that event): pay = that fixed
+//   amount, and "hours" is BACK-CALCULATED as amount ÷ rate - not taken from
+//   the clock. This derived hours figure is what the monthly summary and all
+//   exports show for that record, since a flat event fee is being expressed
+//   in terms of the worker's hourly rate for reporting purposes.
+//
+// `fallbackRate` (the employee's current default) is only used for records
+// that predate this snapshotting and never got a hourlyRate saved.
+function recordPay(rec, fallbackRate) {
+  const rate = rec.hourlyRate != null ? Number(rec.hourlyRate) : (fallbackRate || 0);
+  if (rec.payMode === "global") {
+    const amount = rec.globalAmount ? Number(rec.globalAmount) : 0;
+    const hours = rate > 0 && amount > 0 ? amount / rate : 0;
+    return { hours, pay: amount, effRate: rate || null };
+  }
+  const hours = recordHours(rec);
+  return { hours, pay: rate * hours, effRate: rate || null };
+}
+
 function monthKey(dateStr) {
   return dateStr ? dateStr.slice(0, 7) : "";
 }
@@ -58,6 +90,187 @@ function monthLabel(key) {
   if (!key) return "";
   const [y, m] = key.split("-").map(Number);
   return new Date(y, m - 1, 1).toLocaleDateString("he-IL", { month: "long", year: "numeric" });
+}
+
+// Shared by SummaryTab and the Workers-tab export: totals per employee for one month.
+function computeMonthSummary(events, selMonth, rates) {
+  const monthEvents = events.filter((e) => monthKey(e.date) === selMonth);
+  const map = {};
+  for (const ev of monthEvents) {
+    for (const rec of ev.records) {
+      const { hours, pay, effRate } = recordPay(rec, rates?.[rec.employeeId]);
+      if (!map[rec.employeeId]) map[rec.employeeId] = { hours: 0, pay: 0, byEvent: [], days: new Set() };
+      const entry = map[rec.employeeId];
+      entry.hours += hours;
+      entry.pay += pay;
+      entry.byEvent.push({ eventName: ev.name, date: ev.date, hours, pay, effRate });
+      entry.days.add(ev.date);
+    }
+  }
+  Object.values(map).forEach((v) => { v.dayCount = v.days.size; });
+  return map;
+}
+
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+function csvEscape(v) {
+  const s = v == null ? "" : String(v);
+  return `"${s.replace(/"/g, '""')}"`;
+}
+
+// Builds a title row + header row + data rows, matching the office's
+// existing payroll-sheet template (title merged across the top, then a
+// single header row, then one row per person). Used for CSV export only -
+// XLSX export uses the styled ExcelJS builder below instead.
+function buildTitledAOA(title, headers, rows) {
+  return [
+    [title, ...Array(headers.length - 1).fill("")],
+    headers,
+    ...rows,
+  ];
+}
+
+function exportAoaAsCSV(aoa, filename) {
+  const lines = aoa.map((row) => row.map(csvEscape).join(","));
+  const blob = new Blob(["\uFEFF" + lines.join("\r\n")], { type: "text/csv;charset=utf-8;" });
+  downloadBlob(blob, filename);
+}
+
+// Colors lifted directly from the office's existing payroll-template file:
+// light green title band, paler green header band, thin borders throughout,
+// Arial 11, right-to-left sheet.
+const XLSX_TITLE_FILL = "FFB3E5A1";
+const XLSX_HEADER_FILL = "FFD9F2D0";
+const XLSX_THIN = { style: "thin" };
+const XLSX_BORDER = { top: XLSX_THIN, bottom: XLSX_THIN, left: XLSX_THIN, right: XLSX_THIN };
+
+function styleXlsxCell(cell, { fill, bold } = {}) {
+  cell.font = { name: "Arial", size: 11, bold: !!bold };
+  cell.alignment = { horizontal: "center", vertical: "middle", wrapText: true };
+  cell.border = XLSX_BORDER;
+  if (fill) cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: fill } };
+}
+
+// columns: [{ label, subLabel?, width? }, ...] - a column with a subLabel
+// gets a real two-row header (like סוג שכר/חודשי/יומי/שעתי in the original);
+// every other column's single label just spans both header rows.
+function addPayrollSheet(workbook, sheetName, titleText, columns, dataRows) {
+  const ws = workbook.addWorksheet(String(sheetName).slice(0, 31), { views: [{ rightToLeft: true }] });
+  const numCols = columns.length;
+
+  ws.mergeCells(1, 1, 1, numCols);
+  const titleCell = ws.getCell(1, 1);
+  titleCell.value = titleText;
+  styleXlsxCell(titleCell, { fill: XLSX_TITLE_FILL, bold: true });
+
+  columns.forEach((col, i) => {
+    const c = i + 1;
+    if (col.subLabel != null) {
+      const main = ws.getCell(2, c);
+      main.value = col.label;
+      styleXlsxCell(main, { fill: XLSX_HEADER_FILL });
+      const sub = ws.getCell(3, c);
+      sub.value = col.subLabel;
+      styleXlsxCell(sub, { fill: XLSX_HEADER_FILL });
+    } else {
+      ws.mergeCells(2, c, 3, c);
+      const main = ws.getCell(2, c);
+      main.value = col.label;
+      styleXlsxCell(main, { fill: XLSX_HEADER_FILL });
+    }
+  });
+
+  dataRows.forEach((row, r) => {
+    row.forEach((val, c) => {
+      const cell = ws.getCell(4 + r, c + 1);
+      cell.value = val;
+      styleXlsxCell(cell);
+    });
+  });
+
+  ws.columns = columns.map((col) => ({ width: col.width || 12 }));
+  return ws;
+}
+
+async function downloadWorkbook(workbook, filename) {
+  const buffer = await workbook.xlsx.writeBuffer();
+  const blob = new Blob([buffer], { type: "application/octet-stream" });
+  downloadBlob(blob, filename);
+}
+
+async function withExcelJS(fn) {
+  try {
+    const ExcelJS = await import("exceljs");
+    const Ctor = ExcelJS.Workbook ? ExcelJS : ExcelJS.default;
+    await fn(Ctor);
+  } catch (e) {
+    console.error(e);
+    alert('ייצוא ל-Excel דורש חבילת "exceljs" (npm install exceljs). אפשר בינתיים לייצא כ-CSV.');
+  }
+}
+
+// Full column spec for the payroll summary sheets (monthly and yearly).
+const SUMMARY_COLUMNS = [
+  { label: "", width: 6 },
+  { label: "שם העובד/ת", width: 20 },
+  { label: "סוג שכר", subLabel: "חודשי/יומי/שעתי", width: 14 },
+  { label: "סוג תשלום", subLabel: "ברוטו /נטו", width: 12 },
+  { label: "שכר לשעה", width: 10 },
+  { label: "שעות עבודה", width: 10 },
+  { label: "ימי עבודה", width: 10 },
+  { label: "בונוס", width: 8 },
+  { label: "חופש", width: 8 },
+  { label: "מחלה", width: 8 },
+  { label: "סכום", width: 10 },
+  { label: "בנק", width: 8 },
+  { label: "סניף", width: 8 },
+  { label: "מספר חשבון", width: 14 },
+  { label: "הערות", width: 20 },
+];
+
+// Same summary row shape as computeMonthSummary's employee entries -> a
+// worksheet-ready array-of-arrays, used by both the monthly and yearly export.
+// שכר לשעה shows the employee's actual CONFIGURED default rate (from the
+// Workers tab), not an average of pay÷hours - those can differ whenever any
+// of the month's events were paid via the "global" (fixed-amount) mode, or
+// a per-event rate override was used, which would otherwise silently distort
+// the number shown here away from what's actually set for the worker.
+function buildSummaryRows(employeeList, perEmployee, payrollByEmployeeId, rates) {
+  const list = employeeList
+    .filter((emp) => perEmployee[emp.id])
+    .slice()
+    .sort((a, b) => a.name.localeCompare(b.name, "he"));
+  return list.map((emp, i) => {
+    const d = perEmployee[emp.id];
+    const payroll = payrollByEmployeeId?.[emp.id] || {};
+    const configuredRate = rates?.[emp.id];
+    return [
+      i + 1,
+      emp.name,
+      "שעתי",
+      "",
+      configuredRate ? Number(configuredRate).toFixed(2) : "",
+      d.hours.toFixed(2),
+      d.dayCount,
+      "",
+      "",
+      "",
+      d.pay ? Math.round(d.pay) : "",
+      payroll.bankNumber || "",
+      payroll.branchNumber || "",
+      payroll.accountNumber || "",
+      "",
+    ];
+  });
 }
 
 export default function App() {
@@ -89,7 +302,7 @@ export default function App() {
   };
 
   // Used by the personal page after a successful profile edit, to keep the
-  // header + rest of the app showing the up-to-date name/bank details.
+  // header + rest of the app showing the up-to-date name.
   const handleUpdateSession = (patch) => {
     setSession((s) => ({ ...s, ...patch }));
   };
@@ -102,7 +315,7 @@ export default function App() {
 
   if (checking) {
     return (
-      <div dir="rtl" style={{ minHeight: "100vh", width: "100%", background: COLORS.paper, display: "flex", alignItems: "center", justifyContent: "center", fontFamily: "'Assistant','Segoe UI',sans-serif" }}>
+      <div dir="rtl" style={{ minHeight: "100vh", width: "100%", background: COLORS.paper, display: "flex", alignItems: "center", justifyContent: "center", fontFamily: BODY_FONT }}>
         <div className="mono" style={{ color: COLORS.muted }}>טוען…</div>
       </div>
     );
@@ -143,18 +356,19 @@ export default function App() {
 
 function AuthShell({ children }) {
   return (
-    <div dir="rtl" style={{ minHeight: "100vh", width: "100%", background: COLORS.paper, display: "flex", alignItems: "center", justifyContent: "center", padding: 20, fontFamily: "'Assistant','Segoe UI',sans-serif" }}>
+    <div dir="rtl" style={{ minHeight: "100vh", width: "100%", background: COLORS.paper, display: "flex", alignItems: "center", justifyContent: "center", padding: 20, fontFamily: BODY_FONT }}>
       <style>{`
-        @import url('https://fonts.googleapis.com/css2?family=Assistant:wght@400;600;700&family=JetBrains+Mono:wght@500;700&display=swap');
+        ${FONT_IMPORT}
         * { box-sizing: border-box; }
         .mono { font-family: 'JetBrains Mono', 'Courier New', monospace; }
+        .title-font { font-family: ${TITLE_FONT}; }
       `}</style>
       <div style={{ width: "100%", maxWidth: 360 }}>
         <div style={{ textAlign: "center", marginBottom: 22 }}>
           <div style={{ width: 52, height: 52, borderRadius: "50%", border: `2px solid ${COLORS.brass}`, display: "flex", alignItems: "center", justifyContent: "center", margin: "0 auto 10px" }}>
             <Clock size={24} color={COLORS.brass} />
           </div>
-          <div style={{ fontWeight: 700, fontSize: 22, color: COLORS.text }}>BarisTime</div>
+          <div className="title-font" style={{ fontWeight: 400, fontSize: 24, color: COLORS.text }}>BarisTime</div>
           <div style={{ fontSize: 12.5, color: COLORS.muted }}>מעקב שעות עבודה לאירועים</div>
         </div>
         <Card>{children}</Card>
@@ -198,7 +412,7 @@ function LoginScreen({ onLoggedIn, onGoRegister }) {
 
   return (
     <AuthShell>
-      <div style={{ fontWeight: 700, marginBottom: 14, fontSize: 15 }}>התחברות</div>
+      <div className="title-font" style={{ fontSize: 17, marginBottom: 14 }}>התחברות</div>
       <ErrorMsg text={error} />
       <FieldInput placeholder="שם משתמש" value={username} onChange={(e) => setUsername(e.target.value)} onKeyDown={(e) => e.key === "Enter" && submit()} />
       <FieldInput placeholder="סיסמה" type="password" value={password} onChange={(e) => setPassword(e.target.value)} onKeyDown={(e) => e.key === "Enter" && submit()} />
@@ -239,7 +453,7 @@ function RegisterScreen({ onRegistered, onGoLogin }) {
 
   return (
     <AuthShell>
-      <div style={{ fontWeight: 700, marginBottom: 4, fontSize: 15 }}>הרשמה</div>
+      <div className="title-font" style={{ fontSize: 17, marginBottom: 4 }}>הרשמה</div>
       <div style={{ fontSize: 12.5, color: COLORS.muted, marginBottom: 14 }}>הסיסמה הראשונית תהיה <span className="mono">1234</span>, ותצטרך/י להחליף אותה ולהשלים פרטים אישיים בכניסה הראשונה.</div>
       <ErrorMsg text={error} />
       <FieldInput placeholder="קוד הזמנה" value={inviteCode} onChange={(e) => setInviteCode(e.target.value)} />
@@ -283,8 +497,8 @@ function ForceChangePasswordScreen({ session, onDone, onLogout }) {
 
   return (
     <AuthShell>
-      <div style={{ fontWeight: 700, marginBottom: 4, fontSize: 15 }}>נדרש שינוי סיסמה</div>
-      <div style={{ fontSize: 12.5, color: COLORS.muted, marginBottom: 14 }}>שלום {session.fullName}, זו הכניסה הראשונה שלך — יש להחליף את הסיסמה הראשונית לפני שממשיכים.</div>
+      <div className="title-font" style={{ fontSize: 17, marginBottom: 4 }}>נדרש שינוי סיסמה</div>
+      <div style={{ fontSize: 12.5, color: COLORS.muted, marginBottom: 14 }}>זו הכניסה הראשונה שלך — יש להחליף את הסיסמה הראשונית לפני שממשיכים.</div>
       <ErrorMsg text={error} />
       <FieldInput placeholder="הסיסמה הנוכחית (1234)" type="password" value={oldPassword} onChange={(e) => setOldPassword(e.target.value)} />
       <FieldInput placeholder="סיסמה חדשה" type="password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} />
@@ -336,8 +550,8 @@ function CompleteProfileScreen({ session, onDone, onLogout }) {
 
   return (
     <AuthShell>
-      <div style={{ fontWeight: 700, marginBottom: 4, fontSize: 15 }}>השלמת פרטים אישיים</div>
-      <div style={{ fontSize: 12.5, color: COLORS.muted, marginBottom: 14 }}>שלום {session.username}, נותר להשלים את הפרטים האישיים ופרטי חשבון הבנק לפני שממשיכים.</div>
+      <div className="title-font" style={{ fontSize: 17, marginBottom: 4 }}>השלמת פרטים אישיים</div>
+      <div style={{ fontSize: 12.5, color: COLORS.muted, marginBottom: 14 }}>נותר להשלים את הפרטים האישיים ופרטי חשבון הבנק לפני שממשיכים.</div>
       <ErrorMsg text={error} />
       <FieldInput placeholder="שם מלא בעברית" value={fullName} onChange={(e) => setFullName(e.target.value)} />
       <FieldInput
@@ -347,7 +561,7 @@ function CompleteProfileScreen({ session, onDone, onLogout }) {
         inputMode="tel"
       />
 
-      <div style={{ fontWeight: 700, fontSize: 12.5, color: COLORS.muted, margin: "10px 0 8px" }}>פרטי חשבון בנק</div>
+      <div className="title-font" style={{ fontSize: 14, color: COLORS.muted, margin: "10px 0 8px" }}>פרטי חשבון בנק</div>
       <FieldInput
         placeholder="מספר בנק (1-2 ספרות)"
         value={bankNumber}
@@ -372,6 +586,7 @@ function CompleteProfileScreen({ session, onDone, onLogout }) {
       <Btn variant="brass" style={{ width: "100%", justifyContent: "center", marginBottom: 10 }} onClick={submit}>
         {busy ? "שומר/ת…" : "שמירה והמשך"}
       </Btn>
+      <div style={{ fontSize: 11.5, color: COLORS.muted, marginBottom: 10 }}>את/ה תוכל/י להעלות את טופס 101 מהאזור האישי מיד לאחר מכן.</div>
       <button
         onClick={onLogout}
         style={{ width: "100%", background: "none", border: "none", color: COLORS.muted, fontSize: 13, textDecoration: "underline", cursor: "pointer" }}
@@ -392,14 +607,31 @@ function MainApp({ session, onLogout, onUpdateSession }) {
   const role = session.role;
   const isAdmin = role === "admin";
   const [rates, setRates] = useState({});
+  const [payrollByUsername, setPayrollByUsername] = useState({});
 
-  // Rates are only readable by admins per the security rules - regular
-  // users simply never subscribe, so they never see anyone's pay.
+  // Rates and payroll info are only readable by admins per the security
+  // rules - regular users simply never subscribe.
   useEffect(() => {
     if (!isAdmin) return;
     const unsub = subscribeToRates((r) => setRates(r));
     return () => unsub && unsub();
   }, [isAdmin]);
+
+  useEffect(() => {
+    if (!isAdmin) return;
+    const unsub = subscribeToPayrollInfo((p) => setPayrollByUsername(p));
+    return () => unsub && unsub();
+  }, [isAdmin]);
+
+  // Re-key payroll info by employeeId (each doc carries its own employeeId)
+  // so the Workers tab can join it against the employees list.
+  const payrollByEmployeeId = useMemo(() => {
+    const map = {};
+    Object.values(payrollByUsername).forEach((p) => {
+      if (p.employeeId) map[p.employeeId] = p;
+    });
+    return map;
+  }, [payrollByUsername]);
 
   const updateRate = useCallback(async (employeeId, rate) => {
     try {
@@ -456,7 +688,7 @@ function MainApp({ session, onLogout, onUpdateSession }) {
 
   const addEvent = useCallback((name, date) => {
     const id = uid();
-    setData((d) => ({ ...d, events: [{ id, name, date, records: [] }, ...d.events] }));
+    setData((d) => ({ ...d, events: [{ id, name, date, details: "", records: [] }, ...d.events] }));
     setActiveEventId(id);
   }, []);
 
@@ -469,16 +701,25 @@ function MainApp({ session, onLogout, onUpdateSession }) {
     setData((d) => ({ ...d, events: d.events.map((e) => (e.id === id ? { ...e, ...patch } : e)) }));
   }, []);
 
-  const addRecord = useCallback((eventId, employeeId, autoCheckIn) => {
+  const addRecord = useCallback(async (eventId, employeeId, autoCheckIn) => {
+    // Snapshot the employee's CURRENT default rate onto the new record right
+    // now, so a later change to their default rate never retroactively
+    // changes pay for this event. Admin already has the live rates map;
+    // a regular user self-joining reads only their own rate doc (allowed by
+    // the security rules specifically for that one document).
+    let hourlyRate = isAdmin ? (rates?.[employeeId] ?? null) : null;
+    if (!isAdmin) {
+      hourlyRate = await fetchEmployeeRate(employeeId);
+    }
     setData((d) => ({
       ...d,
       events: d.events.map((e) =>
         e.id === eventId
-          ? { ...e, records: [...e.records, { id: uid(), employeeId, checkIn: autoCheckIn ? nowTimeStr() : null, checkOut: null, manualHours: null }] }
+          ? { ...e, records: [...e.records, { id: uid(), employeeId, checkIn: autoCheckIn ? nowTimeStr() : null, checkOut: null, manualHours: null, payMode: "hourly", globalAmount: null, hourlyRate }] }
           : e
       ),
     }));
-  }, []);
+  }, [rates, isAdmin]);
 
   const updateRecord = useCallback((eventId, recordId, patch) => {
     setData((d) => ({
@@ -499,11 +740,12 @@ function MainApp({ session, onLogout, onUpdateSession }) {
   const activeEvent = data.events.find((e) => e.id === activeEventId) || null;
 
   return (
-    <div dir="rtl" style={{ fontFamily: "'Assistant','Segoe UI',sans-serif", background: COLORS.paper, minHeight: "100vh", width: "100%", color: COLORS.text }}>
+    <div dir="rtl" style={{ fontFamily: BODY_FONT, background: COLORS.paper, minHeight: "100vh", width: "100%", color: COLORS.text }}>
       <style>{`
-        @import url('https://fonts.googleapis.com/css2?family=Assistant:wght@400;600;700&family=JetBrains+Mono:wght@500;700&display=swap');
+        ${FONT_IMPORT}
         * { box-sizing: border-box; }
         .mono { font-family: 'JetBrains Mono', 'Courier New', monospace; }
+        .title-font { font-family: ${TITLE_FONT}; }
         .punch-card { position: relative; }
         .punch-card::before {
           content: '';
@@ -546,7 +788,7 @@ function MainApp({ session, onLogout, onUpdateSession }) {
               <img src={logoImg} alt="BarisTime" style={{ width: "100%", height: "100%", objectFit: "cover" }} />
             </div>
             <div>
-              <div style={{ fontWeight: 700, fontSize: 18, letterSpacing: 0.3 }}>BarisTime</div>
+              <div className="title-font" style={{ fontSize: 20, letterSpacing: 0.3 }}>BarisTime</div>
               <div style={{ fontSize: 12, color: "#C9C2AF" }}>מעקב שעות עבודה לאירועים</div>
             </div>
           </div>
@@ -620,12 +862,14 @@ function MainApp({ session, onLogout, onUpdateSession }) {
             {tab === "employees" && (
               <EmployeesTab
                 employees={data.employees}
+                events={data.events}
                 onAdd={addEmployee}
                 onRemove={removeEmployee}
                 onUpdate={updateEmployee}
                 isAdmin={isAdmin}
                 rates={rates}
                 onSetRate={updateRate}
+                payrollByEmployeeId={payrollByEmployeeId}
               />
             )}
             {tab === "events" && (
@@ -642,9 +886,10 @@ function MainApp({ session, onLogout, onUpdateSession }) {
                 onRemoveRecord={removeRecord}
                 isAdmin={isAdmin}
                 session={session}
+                rates={rates}
               />
             )}
-            {tab === "summary" && <SummaryTab events={data.events} employees={data.employees} isAdmin={isAdmin} session={session} rates={rates} />}
+            {tab === "summary" && <SummaryTab events={data.events} employees={data.employees} isAdmin={isAdmin} session={session} rates={rates} payrollByEmployeeId={payrollByEmployeeId} />}
           </>
         )}
       </div>
@@ -653,17 +898,25 @@ function MainApp({ session, onLogout, onUpdateSession }) {
 }
 
 // Personal page: reachable via the header icon once logged in. Lets the
-// user change their own password (must re-enter the current one) and edit
-// their display name + bank details. All changes are persisted to Firestore.
+// user change their own password (must re-enter the current one), edit
+// their display name + bank details, and upload their signed 101 form.
 function ProfilePage({ session, onUpdateSession, onBack, onNameChanged }) {
   const [fullName, setFullName] = useState(session.fullName || "");
-  const [phone, setPhone] = useState(session.phone || "");
-  const [bankNumber, setBankNumber] = useState(session.bankDetails?.bankNumber || "");
-  const [branchNumber, setBranchNumber] = useState(session.bankDetails?.branchNumber || "");
-  const [accountNumber, setAccountNumber] = useState(session.bankDetails?.accountNumber || "");
+  const [phone, setPhone] = useState("");
+  const [bankNumber, setBankNumber] = useState("");
+  const [branchNumber, setBranchNumber] = useState("");
+  const [accountNumber, setAccountNumber] = useState("");
+  const [loadingPayroll, setLoadingPayroll] = useState(true);
   const [profileError, setProfileError] = useState("");
   const [profileSaved, setProfileSaved] = useState(false);
   const [profileBusy, setProfileBusy] = useState(false);
+
+  const [form101Url, setForm101Url] = useState("");
+  const [form101FileName, setForm101FileName] = useState("");
+  const [selectedFile, setSelectedFile] = useState(null);
+  const [form101Busy, setForm101Busy] = useState(false);
+  const [form101Error, setForm101Error] = useState("");
+  const [form101Saved, setForm101Saved] = useState(false);
 
   const [oldPassword, setOldPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
@@ -671,6 +924,26 @@ function ProfilePage({ session, onUpdateSession, onBack, onNameChanged }) {
   const [pwError, setPwError] = useState("");
   const [pwSaved, setPwSaved] = useState(false);
   const [pwBusy, setPwBusy] = useState(false);
+
+  // Bank details/phone/101-form live in a separate, restricted collection
+  // now (not on the session object), so fetch them fresh whenever this page opens.
+  useEffect(() => {
+    let cancelled = false;
+    setLoadingPayroll(true);
+    fetchMyPayrollInfo(session.username)
+      .then((p) => {
+        if (cancelled || !p) return;
+        setPhone(p.phone || "");
+        setBankNumber(p.bankNumber || "");
+        setBranchNumber(p.branchNumber || "");
+        setAccountNumber(p.accountNumber || "");
+        setForm101Url(p.form101Url || "");
+        setForm101FileName(p.form101FileName || "");
+      })
+      .catch(() => {})
+      .finally(() => !cancelled && setLoadingPayroll(false));
+    return () => { cancelled = true; };
+  }, [session.username]);
 
   const saveProfile = async () => {
     setProfileError("");
@@ -689,6 +962,25 @@ function ProfilePage({ session, onUpdateSession, onBack, onNameChanged }) {
       setProfileError(e.message || "שגיאה בשמירת הפרטים");
     } finally {
       setProfileBusy(false);
+    }
+  };
+
+  const uploadForm101 = async () => {
+    if (!selectedFile) return;
+    setForm101Error("");
+    setForm101Saved(false);
+    setForm101Busy(true);
+    try {
+      const url = await uploadForm101File(session.username, selectedFile);
+      await saveForm101(session.username, { url, fileName: selectedFile.name });
+      setForm101Url(url);
+      setForm101FileName(selectedFile.name);
+      setSelectedFile(null);
+      setForm101Saved(true);
+    } catch (e) {
+      setForm101Error(e.message || "שגיאה בהעלאת הקובץ");
+    } finally {
+      setForm101Busy(false);
     }
   };
 
@@ -722,12 +1014,15 @@ function ProfilePage({ session, onUpdateSession, onBack, onNameChanged }) {
         <ArrowRight size={15} /> חזרה
       </button>
 
-      <div style={{ fontWeight: 700, fontSize: 18, marginBottom: 16 }}>האזור האישי</div>
+      <div className="title-font" style={{ fontSize: 20, marginBottom: 16 }}>האזור האישי</div>
 
       <Card style={{ marginBottom: 20 }}>
-        <div style={{ fontWeight: 700, marginBottom: 12, fontSize: 15 }}>פרטים אישיים ופרטי בנק</div>
+        <div className="title-font" style={{ fontSize: 16, marginBottom: 12 }}>פרטים אישיים ופרטי בנק</div>
         <ErrorMsg text={profileError} />
         {profileSaved && <div style={{ color: COLORS.green, fontSize: 12.5, marginBottom: 10 }}>הפרטים נשמרו בהצלחה</div>}
+        {loadingPayroll ? (
+          <div className="mono" style={{ fontSize: 12.5, color: COLORS.muted, marginBottom: 10 }}>טוען פרטים…</div>
+        ) : null}
         <FieldInput placeholder="שם מלא" value={fullName} onChange={(e) => setFullName(e.target.value)} />
         <FieldInput
           placeholder="מספר טלפון (לדוגמה 0501234567)"
@@ -759,8 +1054,33 @@ function ProfilePage({ session, onUpdateSession, onBack, onNameChanged }) {
         </Btn>
       </Card>
 
+      <Card style={{ marginBottom: 20 }}>
+        <div className="title-font" style={{ fontSize: 16, marginBottom: 12 }}>טופס 101</div>
+        <ErrorMsg text={form101Error} />
+        {form101Saved && <div style={{ color: COLORS.green, fontSize: 12.5, marginBottom: 10 }}>הטופס הועלה בהצלחה</div>}
+        <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10, fontSize: 13 }}>
+          <FileText size={16} color={form101Url ? COLORS.green : COLORS.muted} />
+          {form101Url ? (
+            <a href={form101Url} target="_blank" rel="noopener noreferrer" style={{ color: COLORS.brassDark, fontWeight: 700, textDecoration: "underline" }}>
+              {form101FileName || "צפייה בטופס שהועלה"}
+            </a>
+          ) : (
+            <span style={{ color: COLORS.muted }}>טרם הועלה טופס 101</span>
+          )}
+        </div>
+        <input
+          type="file"
+          accept="application/pdf,image/*"
+          onChange={(e) => setSelectedFile(e.target.files?.[0] || null)}
+          style={{ marginBottom: 10, fontSize: 13, width: "100%" }}
+        />
+        <Btn variant="brass" onClick={uploadForm101}>
+          {form101Busy ? "מעלה…" : <><Upload size={14} /> העלאת קובץ</>}
+        </Btn>
+      </Card>
+
       <Card>
-        <div style={{ fontWeight: 700, marginBottom: 12, fontSize: 15 }}>שינוי סיסמה</div>
+        <div className="title-font" style={{ fontSize: 16, marginBottom: 12 }}>שינוי סיסמה</div>
         <ErrorMsg text={pwError} />
         {pwSaved && <div style={{ color: COLORS.green, fontSize: 12.5, marginBottom: 10 }}>הסיסמה עודכנה בהצלחה</div>}
         <FieldInput placeholder="סיסמה נוכחית" type="password" value={oldPassword} onChange={(e) => setOldPassword(e.target.value)} />
@@ -802,15 +1122,75 @@ function Btn({ children, onClick, variant = "primary", small, style }) {
   );
 }
 
-function EmployeesTab({ employees, onAdd, onRemove, onUpdate, isAdmin, rates, onSetRate }) {
+function EmployeesTab({ employees, events, onAdd, onRemove, onUpdate, isAdmin, rates, onSetRate, payrollByEmployeeId }) {
   const [name, setName] = useState("");
   const [rate, setRate] = useState("");
+  const [search, setSearch] = useState("");
+  const [sortDir, setSortDir] = useState("asc"); // asc | desc
+  const [expandedId, setExpandedId] = useState(null);
+
+  const visibleEmployees = useMemo(() => {
+    let list = employees;
+    const q = search.trim().toLowerCase();
+    if (q) list = list.filter((e) => e.name.toLowerCase().includes(q));
+    list = [...list].sort((a, b) => a.name.localeCompare(b.name, "he"));
+    if (sortDir === "desc") list.reverse();
+    return list;
+  }, [employees, search, sortDir]);
+
+  // A worker-roster export: just each person's contact/pay/bank details, not
+  // any month-specific hours (that belongs to the monthly/yearly summary export).
+  const WORKERS_COLUMNS = [
+    { label: "", width: 6 },
+    { label: "שם העובד/ת", width: 20 },
+    { label: "טלפון", width: 14 },
+    { label: "שכר לשעה", width: 10 },
+    { label: "בנק", width: 8 },
+    { label: "סניף", width: 8 },
+    { label: "מספר חשבון", width: 14 },
+    { label: "טופס 101", width: 12 },
+    { label: "הערות", width: 20 },
+  ];
+
+  const exportRows = useMemo(() => {
+    return visibleEmployees.map((emp, i) => {
+      const payroll = payrollByEmployeeId?.[emp.id] || {};
+      const rt = rates?.[emp.id] ?? "";
+      return [
+        i + 1,
+        emp.name,
+        payroll.phone || "",
+        rt,
+        payroll.bankNumber || "",
+        payroll.branchNumber || "",
+        payroll.accountNumber || "",
+        payroll.form101Url ? "הועלה" : "לא הועלה",
+        "",
+      ];
+    });
+  }, [visibleEmployees, payrollByEmployeeId, rates]);
+
+  const exportCSV = () => {
+    if (!exportRows.length) return;
+    const headers = WORKERS_COLUMNS.map((c) => c.label);
+    const aoa = buildTitledAOA("רשימת עובדים", headers, exportRows);
+    exportAoaAsCSV(aoa, `baristime-workers.csv`);
+  };
+
+  const exportXLSX = () => {
+    if (!exportRows.length) return;
+    withExcelJS(async (ExcelJS) => {
+      const wb = new ExcelJS.Workbook();
+      addPayrollSheet(wb, "עובדים", "רשימת עובדים", WORKERS_COLUMNS, exportRows);
+      await downloadWorkbook(wb, `baristime-workers.xlsx`);
+    });
+  };
 
   return (
     <div>
       {isAdmin && (
         <Card style={{ marginBottom: 20 }}>
-          <div style={{ fontWeight: 700, marginBottom: 12 }}>הוספת עובד</div>
+          <div className="title-font" style={{ fontSize: 16, marginBottom: 12 }}>הוספת עובד</div>
           <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
             <input
               placeholder="שם העובד"
@@ -840,21 +1220,53 @@ function EmployeesTab({ employees, onAdd, onRemove, onUpdate, isAdmin, rates, on
         </Card>
       )}
 
+      {isAdmin && (
+        <Card style={{ marginBottom: 16 }}>
+          <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+            <div style={{ position: "relative", flex: 2, minWidth: 180 }}>
+              <Search size={14} color={COLORS.muted} style={{ position: "absolute", top: "50%", right: 10, transform: "translateY(-50%)" }} />
+              <input
+                placeholder="חיפוש עובד לפי שם…"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                style={{ width: "100%", padding: "8px 32px 8px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7, boxSizing: "border-box" }}
+              />
+            </div>
+            <Btn variant="ghost" small onClick={() => setSortDir((d) => (d === "asc" ? "desc" : "asc"))}>
+              <ArrowUpDown size={13} /> מיון {sortDir === "asc" ? "א-ת" : "ת-א"}
+            </Btn>
+            <Btn variant="ghost" small onClick={exportCSV}>
+              <Download size={13} /> CSV
+            </Btn>
+            <Btn variant="ghost" small onClick={exportXLSX}>
+              <Download size={13} /> Excel
+            </Btn>
+          </div>
+        </Card>
+      )}
+
       {employees.length === 0 ? (
         <EmptyState text="עדיין אין עובדים." />
       ) : isAdmin ? (
-        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          {employees.map((emp) => (
-            <EmployeeRow
-              key={emp.id}
-              emp={emp}
-              rate={rates[emp.id] ?? null}
-              onRemove={() => onRemove(emp.id)}
-              onUpdate={(patch) => onUpdate(emp.id, patch)}
-              onSetRate={(r) => onSetRate(emp.id, r)}
-            />
-          ))}
-        </div>
+        visibleEmployees.length === 0 ? (
+          <EmptyState text="לא נמצאו עובדים התואמים לחיפוש." />
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            {visibleEmployees.map((emp) => (
+              <EmployeeRow
+                key={emp.id}
+                emp={emp}
+                rate={rates[emp.id] ?? null}
+                payroll={payrollByEmployeeId?.[emp.id]}
+                expanded={expandedId === emp.id}
+                onToggleExpand={() => setExpandedId((cur) => (cur === emp.id ? null : emp.id))}
+                onRemove={() => onRemove(emp.id)}
+                onUpdate={(patch) => onUpdate(emp.id, patch)}
+                onSetRate={(r) => onSetRate(emp.id, r)}
+              />
+            ))}
+          </div>
+        )
       ) : (
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           {employees.map((emp) => (
@@ -866,48 +1278,76 @@ function EmployeesTab({ employees, onAdd, onRemove, onUpdate, isAdmin, rates, on
   );
 }
 
-function EmployeeRow({ emp, rate, onRemove, onUpdate, onSetRate }) {
+function EmployeeRow({ emp, rate, payroll, expanded, onToggleExpand, onRemove, onUpdate, onSetRate }) {
   const [editing, setEditing] = useState(false);
   const [name, setName] = useState(emp.name);
   const [rateInput, setRateInput] = useState(rate ?? "");
 
   return (
-    <Card style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "12px 16px" }}>
-      {editing ? (
-        <div style={{ display: "flex", gap: 8, flex: 1 }}>
-          <input value={name} onChange={(e) => setName(e.target.value)} style={{ flex: 1, padding: "6px 8px", border: `1px solid ${COLORS.border}`, borderRadius: 6 }} />
-          <input type="number" value={rateInput} onChange={(e) => setRateInput(e.target.value)} placeholder="תעריף" style={{ width: 100, padding: "6px 8px", border: `1px solid ${COLORS.border}`, borderRadius: 6 }} />
-        </div>
-      ) : (
-        <div>
-          <div style={{ fontWeight: 700 }}>{emp.name}</div>
-          <div style={{ fontSize: 12.5, color: COLORS.muted }} className="mono">
-            {rate ? `₪${rate} לשעה` : "ללא תעריף"}
+    <Card style={{ padding: "12px 16px" }}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+        {editing ? (
+          <div style={{ display: "flex", gap: 8, flex: 1 }}>
+            <input value={name} onChange={(e) => setName(e.target.value)} style={{ flex: 1, padding: "6px 8px", border: `1px solid ${COLORS.border}`, borderRadius: 6 }} />
+            <input type="number" value={rateInput} onChange={(e) => setRateInput(e.target.value)} placeholder="תעריף" style={{ width: 100, padding: "6px 8px", border: `1px solid ${COLORS.border}`, borderRadius: 6 }} />
           </div>
+        ) : (
+          <div style={{ cursor: "pointer", flex: 1 }} onClick={onToggleExpand}>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700 }}>
+              {expanded ? <ChevronUp size={14} color={COLORS.muted} /> : <ChevronDown size={14} color={COLORS.muted} />}
+              {emp.name}
+            </div>
+            <div style={{ fontSize: 12.5, color: COLORS.muted, marginRight: 20 }} className="mono">
+              {rate ? `₪${rate} לשעה` : "ללא תעריף"}
+            </div>
+          </div>
+        )}
+        <div style={{ display: "flex", gap: 6 }}>
+          {editing ? (
+            <Btn
+              small
+              variant="green"
+              onClick={() => {
+                onUpdate({ name });
+                onSetRate(rateInput ? Number(rateInput) : null);
+                setEditing(false);
+              }}
+            >
+              <Check size={13} />
+            </Btn>
+          ) : (
+            <Btn small variant="ghost" onClick={() => setEditing(true)}>
+              <Pencil size={13} />
+            </Btn>
+          )}
+          <Btn small variant="danger" onClick={onRemove}>
+            <Trash2 size={13} />
+          </Btn>
+        </div>
+      </div>
+
+      {expanded && !editing && (
+        <div style={{ marginTop: 12, paddingTop: 12, borderTop: `1px dashed ${COLORS.border}` }}>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, fontSize: 13, marginBottom: 10 }}>
+            <div><span style={{ color: COLORS.muted }}>טלפון: </span>{payroll?.phone || "—"}</div>
+            <div><span style={{ color: COLORS.muted }}>תעריף: </span>{rate ? `₪${rate}` : "—"}</div>
+            <div><span style={{ color: COLORS.muted }}>מספר בנק: </span>{payroll?.bankNumber || "—"}</div>
+            <div><span style={{ color: COLORS.muted }}>מספר סניף: </span>{payroll?.branchNumber || "—"}</div>
+            <div><span style={{ color: COLORS.muted }}>מספר חשבון: </span>{payroll?.accountNumber || "—"}</div>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13 }}>
+            <FileText size={14} color={payroll?.form101Url ? COLORS.green : COLORS.muted} />
+            {payroll?.form101Url ? (
+              <a href={payroll.form101Url} target="_blank" rel="noopener noreferrer" style={{ color: COLORS.brassDark, fontWeight: 700, textDecoration: "underline" }}>
+                {payroll.form101FileName || "צפייה בטופס 101"}
+              </a>
+            ) : (
+              <span style={{ color: COLORS.muted }}>טופס 101 לא הועלה</span>
+            )}
+          </div>
+          {!payroll && <div style={{ color: COLORS.muted, marginTop: 8 }}>העובד/ת טרם השלימ/ה פרטים אישיים.</div>}
         </div>
       )}
-      <div style={{ display: "flex", gap: 6 }}>
-        {editing ? (
-          <Btn
-            small
-            variant="green"
-            onClick={() => {
-              onUpdate({ name });
-              onSetRate(rateInput ? Number(rateInput) : null);
-              setEditing(false);
-            }}
-          >
-            <Check size={13} />
-          </Btn>
-        ) : (
-          <Btn small variant="ghost" onClick={() => setEditing(true)}>
-            <Pencil size={13} />
-          </Btn>
-        )}
-        <Btn small variant="danger" onClick={onRemove}>
-          <Trash2 size={13} />
-        </Btn>
-      </div>
     </Card>
   );
 }
@@ -920,11 +1360,30 @@ function EmptyState({ text }) {
   );
 }
 
-function EventsTab({ events, employees, activeEvent, setActiveEventId, onAddEvent, onRemoveEvent, onUpdateEvent, onAddRecord, onUpdateRecord, onRemoveRecord, isAdmin, session }) {
+function EventsTab({ events, employees, activeEvent, setActiveEventId, onAddEvent, onRemoveEvent, onUpdateEvent, onAddRecord, onUpdateRecord, onRemoveRecord, isAdmin, session, rates }) {
   const [name, setName] = useState("");
   const [date, setDate] = useState(todayISO());
   const [addingEmp, setAddingEmp] = useState("");
+  const [editingEvent, setEditingEvent] = useState(false);
+  const [editName, setEditName] = useState("");
+  const [editDetails, setEditDetails] = useState("");
   const myEmployee = employees.find((e) => e.id === session.employeeId) || null;
+
+  useEffect(() => {
+    setEditingEvent(false);
+  }, [activeEvent?.id]);
+
+  const startEditEvent = () => {
+    setEditName(activeEvent.name);
+    setEditDetails(activeEvent.details || "");
+    setEditingEvent(true);
+  };
+
+  const saveEditEvent = () => {
+    if (!editName.trim()) return;
+    onUpdateEvent(activeEvent.id, { name: editName.trim(), details: editDetails });
+    setEditingEvent(false);
+  };
 
   return (
     <div>
@@ -933,7 +1392,7 @@ function EventsTab({ events, employees, activeEvent, setActiveEventId, onAddEven
       <div>
         {isAdmin && (
           <Card style={{ marginBottom: 14 }}>
-            <div style={{ fontWeight: 700, marginBottom: 10, fontSize: 14 }}>אירוע חדש</div>
+            <div className="title-font" style={{ fontSize: 16, marginBottom: 10 }}>אירוע חדש</div>
             <input
               placeholder="שם האירוע"
               value={name}
@@ -986,17 +1445,42 @@ function EventsTab({ events, employees, activeEvent, setActiveEventId, onAddEven
           <EmptyState text="בחרי אירוע מהרשימה." />
         ) : (
           <Card className="punch-card">
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 14, borderBottom: `1px dashed ${COLORS.border}`, paddingBottom: 12 }}>
-              <div>
-                <div style={{ fontWeight: 700, fontSize: 17 }}>{activeEvent.name}</div>
-                <div className="mono" style={{ fontSize: 12, color: COLORS.muted }}>{fmtDate(activeEvent.date)}</div>
+            {editingEvent ? (
+              <div style={{ marginBottom: 14, borderBottom: `1px dashed ${COLORS.border}`, paddingBottom: 12 }}>
+                <input
+                  value={editName}
+                  onChange={(e) => setEditName(e.target.value)}
+                  style={{ width: "100%", padding: "8px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7, marginBottom: 8, boxSizing: "border-box", fontWeight: 700 }}
+                />
+                <textarea
+                  value={editDetails}
+                  onChange={(e) => setEditDetails(e.target.value)}
+                  placeholder="פרטים נוספים על האירוע (מיקום, הערות וכו')"
+                  rows={3}
+                  style={{ width: "100%", padding: "8px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7, marginBottom: 8, boxSizing: "border-box", fontFamily: "inherit", resize: "vertical" }}
+                />
+                <div style={{ display: "flex", gap: 6 }}>
+                  <Btn small variant="green" onClick={saveEditEvent}><Check size={13} /> שמירה</Btn>
+                  <Btn small variant="ghost" onClick={() => setEditingEvent(false)}><X size={13} /> ביטול</Btn>
+                </div>
               </div>
-              {isAdmin && (
-                <Btn small variant="danger" onClick={() => onRemoveEvent(activeEvent.id)}>
-                  <Trash2 size={13} /> מחק אירוע
-                </Btn>
-              )}
-            </div>
+            ) : (
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 14, borderBottom: `1px dashed ${COLORS.border}`, paddingBottom: 12 }}>
+                <div>
+                  <div className="title-font" style={{ fontSize: 18 }}>{activeEvent.name}</div>
+                  <div className="mono" style={{ fontSize: 12, color: COLORS.muted }}>{fmtDate(activeEvent.date)}</div>
+                  {activeEvent.details && <div style={{ fontSize: 13, color: COLORS.text, marginTop: 6, whiteSpace: "pre-wrap" }}>{activeEvent.details}</div>}
+                </div>
+                {isAdmin && (
+                  <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                    <Btn small variant="ghost" onClick={startEditEvent}><Pencil size={13} /></Btn>
+                    <Btn small variant="danger" onClick={() => onRemoveEvent(activeEvent.id)}>
+                      <Trash2 size={13} /> מחק אירוע
+                    </Btn>
+                  </div>
+                )}
+              </div>
+            )}
 
             {myEmployee && (
               <QuickClock
@@ -1044,6 +1528,7 @@ function EventsTab({ events, employees, activeEvent, setActiveEventId, onAddEven
                         key={rec.id}
                         rec={rec}
                         employee={employees.find((e) => e.id === rec.employeeId)}
+                        rate={rates?.[rec.employeeId]}
                         onUpdate={(patch) => onUpdateRecord(activeEvent.id, rec.id, patch)}
                         onRemove={() => onRemoveRecord(activeEvent.id, rec.id)}
                       />
@@ -1204,9 +1689,11 @@ function ParticipantsList({ event, employees }) {
   );
 }
 
-function RecordRow({ rec, employee, onUpdate, onRemove }) {
+function RecordRow({ rec, employee, rate, onUpdate, onRemove }) {
   const [manualMode, setManualMode] = useState(rec.manualHours != null);
   const hours = recordHours(rec);
+  const isGlobal = rec.payMode === "global";
+  const { hours: payHours, pay, effRate } = recordPay(rec, rate);
 
   return (
     <div style={{ border: `1px solid ${COLORS.border}`, borderRadius: 8, padding: "10px 12px" }}>
@@ -1271,11 +1758,43 @@ function RecordRow({ rec, employee, onUpdate, onRemove }) {
           </button>
         </div>
       )}
+
+      <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 10, paddingTop: 10, borderTop: `1px dashed ${COLORS.border}`, flexWrap: "wrap" }}>
+        <span style={{ fontSize: 11.5, color: COLORS.muted }}>אופן תשלום:</span>
+        <Btn small variant={!isGlobal ? "green" : "ghost"} onClick={() => onUpdate({ payMode: "hourly" })}>לפי שעה</Btn>
+        <Btn small variant={isGlobal ? "green" : "ghost"} onClick={() => onUpdate({ payMode: "global" })}>סכום גלובלי</Btn>
+        {isGlobal ? (
+          <input
+            type="number"
+            value={rec.globalAmount ?? ""}
+            onChange={(e) => onUpdate({ globalAmount: e.target.value })}
+            placeholder="סכום ב-₪"
+            style={{ width: 90, padding: "5px 7px", border: `1px solid ${COLORS.border}`, borderRadius: 6 }}
+          />
+        ) : (
+          <>
+            <span style={{ fontSize: 11.5, color: COLORS.muted }}>תעריף לאירוע זה:</span>
+            <input
+              type="number"
+              value={rec.hourlyRate ?? ""}
+              onChange={(e) => onUpdate({ hourlyRate: e.target.value === "" ? null : e.target.value })}
+              placeholder={rate ? String(rate) : "ללא תעריף"}
+              style={{ width: 80, padding: "5px 7px", border: `1px solid ${COLORS.border}`, borderRadius: 6 }}
+            />
+            <span style={{ fontSize: 10.5, color: COLORS.muted }}>(עדכון לאירוע זה בלבד, לא משנה את ברירת המחדל לעתיד)</span>
+          </>
+        )}
+        {pay > 0 && (
+          <span className="mono" style={{ fontSize: 12, color: COLORS.green, fontWeight: 700 }}>
+            לתשלום: ₪{pay.toFixed(0)}{effRate ? ` (₪${effRate.toFixed(1)}/שעה)` : ""}{isGlobal ? ` · ${payHours.toFixed(2)} שעות מחושבות (סכום ÷ תעריף)` : ""}
+          </span>
+        )}
+      </div>
     </div>
   );
 }
 
-function SummaryTab({ events, employees, isAdmin, session, rates }) {
+function SummaryTab({ events, employees, isAdmin, session, rates, payrollByEmployeeId }) {
   const months = useMemo(() => {
     const set = new Set(events.map((e) => monthKey(e.date)));
     return Array.from(set).sort().reverse();
@@ -1288,39 +1807,103 @@ function SummaryTab({ events, employees, isAdmin, session, rates }) {
   }, [months]); // eslint-disable-line
 
   const monthEvents = events.filter((e) => monthKey(e.date) === selMonth);
-
-  const perEmployee = useMemo(() => {
-    const map = {};
-    for (const ev of monthEvents) {
-      for (const rec of ev.records) {
-        const h = recordHours(rec);
-        if (!map[rec.employeeId]) map[rec.employeeId] = { hours: 0, byEvent: [], days: new Set() };
-        map[rec.employeeId].hours += h;
-        map[rec.employeeId].byEvent.push({ eventName: ev.name, date: ev.date, hours: h });
-        map[rec.employeeId].days.add(ev.date);
-      }
-    }
-    // convert Set -> count for easy rendering
-    Object.values(map).forEach((v) => { v.dayCount = v.days.size; });
-    return map;
-  }, [monthEvents]);
+  const perEmployee = useMemo(() => computeMonthSummary(events, selMonth, rates), [events, selMonth, rates]);
 
   const visibleEmployees = isAdmin ? employees : employees.filter((e) => e.id === session.employeeId);
 
   const totalHours = visibleEmployees.reduce((s, emp) => s + (perEmployee[emp.id]?.hours || 0), 0);
   const totalPay = isAdmin
-    ? employees.reduce((s, emp) => {
-        const rec = perEmployee[emp.id];
-        const rate = rates?.[emp.id];
-        if (!rec || !rate) return s;
-        return s + rec.hours * rate;
-      }, 0)
+    ? employees.reduce((s, emp) => s + (perEmployee[emp.id]?.pay || 0), 0)
     : 0;
+
+  // Years available for the yearly export, derived from event dates.
+  const years = useMemo(() => {
+    const set = new Set(events.map((e) => (e.date || "").slice(0, 4)).filter(Boolean));
+    return Array.from(set).sort().reverse();
+  }, [events]);
+  const [selYear, setSelYear] = useState(years[0] || String(new Date().getFullYear()));
+  useEffect(() => {
+    if (years.length && !years.includes(selYear)) setSelYear(years[0]);
+  }, [years]); // eslint-disable-line
+
+  const exportRows = useMemo(
+    () => buildSummaryRows(visibleEmployees, perEmployee, payrollByEmployeeId, rates),
+    [visibleEmployees, perEmployee, payrollByEmployeeId, rates]
+  );
+
+  const exportTitle = `דוח נוכחות מסכם לחישוב שכר - ${monthLabel(selMonth)}`;
+
+  const exportCSV = () => {
+    if (!exportRows.length) return;
+    const headers = SUMMARY_COLUMNS.map((c) => (c.subLabel ? `${c.label} (${c.subLabel})` : c.label));
+    exportAoaAsCSV(buildTitledAOA(exportTitle, headers, exportRows), `baristime-summary-${selMonth}.csv`);
+  };
+
+  const exportXLSX = () => {
+    if (!exportRows.length) return;
+    withExcelJS(async (ExcelJS) => {
+      const wb = new ExcelJS.Workbook();
+      addPayrollSheet(wb, monthLabel(selMonth) || "סיכום", exportTitle, SUMMARY_COLUMNS, exportRows);
+      await downloadWorkbook(wb, `baristime-summary-${selMonth}.xlsx`);
+    });
+  };
+
+  // Yearly export: every month of the selected year that has data gets its
+  // own sheet (Excel) or its own block (CSV), each styled/laid out exactly
+  // like the monthly export above.
+  const yearMonthsWithData = useMemo(() => {
+    return months.filter((m) => m.startsWith(selYear));
+  }, [months, selYear]);
+
+  const exportYearlyXLSX = () => {
+    if (!yearMonthsWithData.length) return;
+    withExcelJS(async (ExcelJS) => {
+      const wb = new ExcelJS.Workbook();
+      yearMonthsWithData
+        .slice()
+        .sort()
+        .forEach((mKey) => {
+          const monthPerEmployee = computeMonthSummary(events, mKey, rates);
+          const empList = isAdmin ? employees : employees.filter((e) => e.id === session.employeeId);
+          const rows = buildSummaryRows(empList, monthPerEmployee, payrollByEmployeeId, rates);
+          if (!rows.length) return;
+          const label = monthLabel(mKey);
+          const sheetTitle = label.split(" ")[0] || mKey;
+          addPayrollSheet(wb, sheetTitle, `דוח נוכחות מסכם לחישוב שכר - ${label}`, SUMMARY_COLUMNS, rows);
+        });
+      if (!wb.worksheets.length) {
+        alert("אין נתונים לשנה זו.");
+        return;
+      }
+      await downloadWorkbook(wb, `baristime-summary-${selYear}.xlsx`);
+    });
+  };
+
+  const exportYearlyCSV = () => {
+    if (!yearMonthsWithData.length) return;
+    const headers = ["חודש", ...SUMMARY_COLUMNS.map((c) => (c.subLabel ? `${c.label} (${c.subLabel})` : c.label))];
+    const allRows = [];
+    yearMonthsWithData
+      .slice()
+      .sort()
+      .forEach((mKey) => {
+        const monthPerEmployee = computeMonthSummary(events, mKey, rates);
+        const empList = isAdmin ? employees : employees.filter((e) => e.id === session.employeeId);
+        const rows = buildSummaryRows(empList, monthPerEmployee, payrollByEmployeeId, rates);
+        rows.forEach((row) => allRows.push([monthLabel(mKey), ...row]));
+      });
+    if (!allRows.length) {
+      alert("אין נתונים לשנה זו.");
+      return;
+    }
+    const aoa = buildTitledAOA(`דוח נוכחות שנתי לחישוב שכר - ${selYear}`, headers, allRows);
+    exportAoaAsCSV(aoa, `baristime-summary-${selYear}.csv`);
+  };
 
   return (
     <div>
-      <Card style={{ marginBottom: 20, display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+      <Card style={{ marginBottom: 14, display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
           <span style={{ fontWeight: 700, fontSize: 14 }}>חודש:</span>
           <select
             value={selMonth}
@@ -1332,11 +1915,44 @@ function SummaryTab({ events, employees, isAdmin, session, rates }) {
               <option key={m} value={m}>{monthLabel(m)}</option>
             ))}
           </select>
+          {isAdmin && (
+            <>
+              <Btn variant="ghost" small onClick={exportCSV}>
+                <Download size={13} /> CSV
+              </Btn>
+              <Btn variant="ghost" small onClick={exportXLSX}>
+                <Download size={13} /> Excel
+              </Btn>
+            </>
+          )}
         </div>
         <div className="mono" style={{ fontSize: 13, color: COLORS.muted }}>
           {monthEvents.length} {monthEvents.length === 1 ? "יום אירוע" : "ימי אירועים"} · סה"כ {totalHours.toFixed(2)} שעות{isAdmin && totalPay > 0 ? ` · ₪${totalPay.toFixed(0)}` : ""}
         </div>
       </Card>
+
+      {isAdmin && (
+        <Card style={{ marginBottom: 20, display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+          <span style={{ fontWeight: 700, fontSize: 14 }}>דוח שנתי:</span>
+          <select
+            value={selYear}
+            onChange={(e) => setSelYear(e.target.value)}
+            style={{ padding: "7px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7 }}
+          >
+            {years.length === 0 && <option value={selYear}>{selYear}</option>}
+            {years.map((y) => (
+              <option key={y} value={y}>{y}</option>
+            ))}
+          </select>
+          <span style={{ fontSize: 12, color: COLORS.muted }}>({yearMonthsWithData.length} חודשים עם נתונים)</span>
+          <Btn variant="ghost" small onClick={exportYearlyCSV}>
+            <Download size={13} /> CSV שנתי
+          </Btn>
+          <Btn variant="ghost" small onClick={exportYearlyXLSX}>
+            <Download size={13} /> Excel שנתי (גיליון לכל חודש)
+          </Btn>
+        </Card>
+      )}
 
       {visibleEmployees.length === 0 || visibleEmployees.every((emp) => !perEmployee[emp.id]) ? (
         <EmptyState text="אין נתונים לחודש זה עדיין." />
@@ -1346,7 +1962,7 @@ function SummaryTab({ events, employees, isAdmin, session, rates }) {
             .filter((emp) => perEmployee[emp.id])
             .sort((a, b) => perEmployee[b.id].hours - perEmployee[a.id].hours)
             .map((emp) => (
-              <SummaryRow key={emp.id} employee={emp} data={perEmployee[emp.id]} showPay={isAdmin} rate={rates?.[emp.id]} />
+              <SummaryRow key={emp.id} employee={emp} data={perEmployee[emp.id]} showPay={isAdmin} />
             ))}
         </div>
       )}
@@ -1354,10 +1970,10 @@ function SummaryTab({ events, employees, isAdmin, session, rates }) {
   );
 }
 
-function SummaryRow({ employee, data, showPay, rate }) {
+function SummaryRow({ employee, data, showPay }) {
   const [open, setOpen] = useState(false);
-  const pay = showPay && rate ? data.hours * rate : null;
   const avgPerDay = data.dayCount ? data.hours / data.dayCount : 0;
+  const avgHourlyRate = data.hours ? data.pay / data.hours : null;
 
   return (
     <Card style={{ padding: "14px 18px" }}>
@@ -1370,7 +1986,7 @@ function SummaryRow({ employee, data, showPay, rate }) {
           <div className="mono" style={{ fontSize: 14, fontWeight: 700, color: COLORS.brassDark }}>
             {data.hours.toFixed(2)} שעות
           </div>
-          {pay != null && <div className="mono" style={{ fontSize: 13, color: COLORS.green, fontWeight: 700 }}>₪{pay.toFixed(0)}</div>}
+          {showPay && data.pay > 0 && <div className="mono" style={{ fontSize: 13, color: COLORS.green, fontWeight: 700 }}>₪{data.pay.toFixed(0)}</div>}
         </div>
       </div>
       {open && (
@@ -1378,13 +1994,23 @@ function SummaryRow({ employee, data, showPay, rate }) {
           {data.byEvent.map((ev, i) => (
             <div key={i} style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5, color: COLORS.muted }}>
               <span>{ev.eventName} · {fmtDate(ev.date)}</span>
-              <span className="mono">{ev.hours.toFixed(2)} שעות</span>
+              <span className="mono">
+                {ev.hours.toFixed(2)} שעות
+                {showPay && ev.effRate ? ` · ₪${ev.effRate.toFixed(1)}/שעה` : ""}
+                {showPay && ev.pay > 0 ? ` · ₪${ev.pay.toFixed(0)}` : ""}
+              </span>
             </div>
           ))}
           <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5, color: COLORS.muted, marginTop: 4, paddingTop: 6, borderTop: `1px dashed ${COLORS.border}` }}>
             <span>ממוצע ליום</span>
             <span className="mono">{avgPerDay.toFixed(2)} שעות</span>
           </div>
+          {showPay && avgHourlyRate != null && (
+            <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5, color: COLORS.muted }}>
+              <span>תעריף שעתי ממוצע</span>
+              <span className="mono">₪{avgHourlyRate.toFixed(1)}/שעה</span>
+            </div>
+          )}
         </div>
       )}
     </Card>

@@ -1,6 +1,7 @@
 import { initializeApp } from "firebase/app";
-import { getFirestore, doc, collection, onSnapshot, setDoc, runTransaction } from "firebase/firestore";
+import { getFirestore, doc, collection, getDoc, onSnapshot, setDoc, runTransaction } from "firebase/firestore";
 import { getAuth, signInAnonymously, onAuthStateChanged } from "firebase/auth";
+import { getStorage, ref as storageRef, uploadBytes, getDownloadURL } from "firebase/storage";
 
 // Paste your config from Firebase Console -> Project settings -> Your apps -> Web app
 const firebaseConfig = {
@@ -16,6 +17,7 @@ const firebaseConfig = {
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app);
 export const auth = getAuth(app);
+export const storage = getStorage(app);
 
 // Every visitor is signed in anonymously behind the scenes. This is what
 // gives Firestore security rules a real request.auth to check — without it,
@@ -131,4 +133,50 @@ export function subscribeToRates(callback) {
 
 export async function setEmployeeRate(employeeId, rate) {
   await setDoc(doc(db, "employeeRates", employeeId), { rate: rate === "" || rate == null ? null : Number(rate) });
+}
+
+// One-off read of a single employee's current default rate. Used to snapshot
+// the rate onto a record the moment it's created. Admins already have the
+// live subscription above; this is specifically for a regular user reading
+// their OWN rate when they self-join an event (allowed by the security
+// rules for that one document, even though they can't list the collection).
+export async function fetchEmployeeRate(employeeId) {
+  try {
+    const snap = await getDoc(doc(db, "employeeRates", employeeId));
+    return snap.exists() ? (snap.data().rate ?? null) : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+// Phone + bank details, keyed by username, one doc per person. Only that
+// person or an admin can read/write it per the security rules. Admins get a
+// live map keyed by username (each doc also carries its own employeeId so
+// the UI can join it against the employees list without touching the
+// separate, non-listable `users` collection at all.
+export function subscribeToPayrollInfo(callback) {
+  return onSnapshot(
+    collection(db, "payrollInfo"),
+    (snap) => {
+      const map = {};
+      snap.forEach((d) => {
+        map[d.id] = d.data();
+      });
+      callback(map);
+    },
+    () => {
+      // non-admins are denied by design - just show nothing
+      callback({});
+    }
+  );
+}
+
+// Uploads a worker's signed 101 tax form to Storage, at a single fixed path
+// per person (re-uploading replaces the previous file). Returns a download URL.
+// Storage rules restrict this path to that person or an admin - see storage.rules.
+export async function uploadForm101File(username, file) {
+  const path = `form101/${username}`;
+  const ref = storageRef(storage, path);
+  await uploadBytes(ref, file, { contentType: file.type || "application/octet-stream" });
+  return getDownloadURL(ref);
 }

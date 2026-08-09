@@ -1,5 +1,5 @@
 import { db, ensureAuthed, auth } from "./firebase";
-import { doc, getDoc, setDoc, updateDoc } from "firebase/firestore";
+import { doc, getDoc, setDoc, updateDoc, deleteField } from "firebase/firestore";
 
 const INVITE_CODE = "CHAPLIN26";
 const DEFAULT_PASSWORD = "1234"; // new users get this, then must change it on first login
@@ -7,13 +7,10 @@ const ADMIN_USERNAME = "chaplin";
 const ADMIN_DEFAULT_PASSWORD = "chaplin04";
 
 // 3-40 chars: Hebrew/English letters, digits, dot, dash, underscore.
-// (This is used as a Firestore document id, so we keep it to safe characters.)
 function isValidUsername(u) {
   return /^[A-Za-z0-9\u0590-\u05FF_.-]{3,40}$/.test(u) && u !== "." && u !== "..";
 }
 
-// Accepts either a local (shortened) number starting with 0, e.g. 0501234567,
-// or an international number with a country prefix, e.g. +972501234567.
 function normalizePhone(raw) {
   const trimmed = (raw || "").trim();
   const hasPlus = trimmed.startsWith("+");
@@ -46,23 +43,6 @@ async function hashPassword(password, salt) {
   return sha256Hex(`${salt}:${password}`);
 }
 
-// Writes a small profile keyed by the browser's anonymous Firebase-Auth uid.
-// Security rules use this to check "is the current request from an admin?" -
-// without it, rules would have no way to know who's asking.
-async function linkProfile(user) {
-  await ensureAuthed();
-  if (!auth.currentUser) return;
-  const ref = doc(db, "userProfiles", auth.currentUser.uid);
-  await setDoc(ref, {
-    username: user.username,
-    fullName: user.fullName,
-    role: user.role,
-    employeeId: user.employeeId,
-  });
-}
-
-// Validates and normalizes the three bank-detail fields. bankNumber is 1-2
-// digits; branchNumber and accountNumber are digit strings of any length.
 function normalizeBankDetails(bankDetails) {
   const bankNumber = String(bankDetails?.bankNumber ?? "").trim();
   const branchNumber = String(bankDetails?.branchNumber ?? "").trim();
@@ -73,6 +53,23 @@ function normalizeBankDetails(bankDetails) {
   if (!/^\d+$/.test(accountNumber)) throw new Error("מספר חשבון חייב להיות מספר");
 
   return { bankNumber, branchNumber, accountNumber };
+}
+
+// Writes a small profile keyed by the browser's anonymous Firebase-Auth uid.
+// Security rules use this to check "is the current request from an admin?"
+// and "does this session belong to username X?" - without it, rules would
+// have no way to know who's asking. NOTE: this holds only identity fields
+// (username/fullName/role/employeeId), never bank details or phone.
+async function linkProfile(user) {
+  await ensureAuthed();
+  if (!auth.currentUser) return;
+  const ref = doc(db, "userProfiles", auth.currentUser.uid);
+  await setDoc(ref, {
+    username: user.username,
+    fullName: user.fullName,
+    role: user.role,
+    employeeId: user.employeeId,
+  });
 }
 
 // Creates the default admin user once, if it doesn't exist yet.
@@ -95,8 +92,6 @@ export async function ensureAdminSeed() {
       mustChangePassword: false,
       profileComplete: true,
       employeeId: null,
-      phone: null,
-      bankDetails: null,
     });
   }
 }
@@ -112,14 +107,12 @@ export async function loginUser(username, password) {
   const hash = await hashPassword(password, u.salt);
   if (hash !== u.hash) throw new Error("שם משתמש או סיסמה שגויים");
   await linkProfile(u);
-  return u; // { username, fullName, role, mustChangePassword, employeeId }
+  return u; // { username, fullName, role, mustChangePassword, profileComplete, employeeId }
 }
 
 // Registers a brand-new regular-user account using a chosen USERNAME (not
-// their full name). Full name, phone, and bank details are collected later,
-// via completeProfile(), right after the forced first password change.
-// Returns the created user record (including a fresh employeeId) so the
-// caller can also add a placeholder employee entry to the shared data.
+// their full name). Full name, phone, and bank details are collected right
+// after the forced first password change, via completeProfile().
 export async function registerUser(inviteCode, username) {
   await ensureAuthed();
   if ((inviteCode || "").trim() !== INVITE_CODE) throw new Error("קוד הזמנה שגוי");
@@ -143,8 +136,6 @@ export async function registerUser(inviteCode, username) {
     mustChangePassword: true,
     profileComplete: false,
     employeeId,
-    phone: null,
-    bankDetails: null,
   };
   await setDoc(ref, record);
   await linkProfile(record);
@@ -153,6 +144,10 @@ export async function registerUser(inviteCode, username) {
 
 // Called once, right after the forced first password change, to collect the
 // user's full name, phone number, and bank details. Marks profileComplete.
+// Bank details + phone are written to a SEPARATE payrollInfo/{username}
+// document (not the users/{username} credential doc), because that document
+// can be read-by-name by any signed-in visitor to check login credentials -
+// bank details must never live there.
 export async function completeProfile(username, { fullName, phone, bankDetails }) {
   await ensureAuthed();
   const cleanName = (fullName || "").trim();
@@ -165,11 +160,18 @@ export async function completeProfile(username, { fullName, phone, bankDetails }
   const ref = doc(db, "users", username);
   const snap = await getDoc(ref);
   if (!snap.exists()) throw new Error("המשתמש לא נמצא");
+  const existing = snap.data();
 
-  const patch = { fullName: cleanName, phone: cleanPhone, bankDetails: cleanBankDetails, profileComplete: true };
-  await updateDoc(ref, patch);
+  const userPatch = { fullName: cleanName, profileComplete: true };
+  await updateDoc(ref, userPatch);
 
-  const updated = { ...snap.data(), ...patch };
+  await setDoc(doc(db, "payrollInfo", username), {
+    employeeId: existing.employeeId,
+    phone: cleanPhone,
+    ...cleanBankDetails,
+  });
+
+  const updated = { ...existing, ...userPatch, phone: cleanPhone, bankDetails: cleanBankDetails };
   await linkProfile(updated);
   return updated;
 }
@@ -188,13 +190,39 @@ export async function updateUserProfile(username, { fullName, phone, bankDetails
   const ref = doc(db, "users", username);
   const snap = await getDoc(ref);
   if (!snap.exists()) throw new Error("המשתמש לא נמצא");
+  const existing = snap.data();
 
-  const patch = { fullName: cleanName, phone: cleanPhone, bankDetails: cleanBankDetails };
-  await updateDoc(ref, patch);
+  const userPatch = { fullName: cleanName };
+  await updateDoc(ref, userPatch);
 
-  const updated = { ...snap.data(), ...patch };
+  await setDoc(doc(db, "payrollInfo", username), {
+    employeeId: existing.employeeId,
+    phone: cleanPhone,
+    ...cleanBankDetails,
+  });
+
+  const updated = { ...existing, ...userPatch, phone: cleanPhone, bankDetails: cleanBankDetails };
   await linkProfile(updated); // keep userProfiles.fullName in sync too
   return updated;
+}
+
+// Reads the current user's own payroll info (phone + bank details), used to
+// pre-fill the personal page. Returns null if not saved yet.
+export async function fetchMyPayrollInfo(username) {
+  await ensureAuthed();
+  const snap = await getDoc(doc(db, "payrollInfo", username));
+  return snap.exists() ? snap.data() : null;
+}
+
+// Records a newly-uploaded 101 form's download URL against this person's
+// payroll doc, without touching their bank details (merge: true).
+export async function saveForm101(username, { url, fileName }) {
+  await ensureAuthed();
+  await setDoc(
+    doc(db, "payrollInfo", username),
+    { form101Url: url, form101FileName: fileName, form101UploadedAt: new Date().toISOString() },
+    { merge: true }
+  );
 }
 
 export async function changePassword(username, oldPassword, newPassword) {
@@ -219,6 +247,20 @@ export async function fetchUser(username) {
   const u = snap.data();
   await linkProfile(u);
   return u;
+}
+
+// One-time cleanup helper: if this account still has legacy phone/bankDetails
+// fields sitting on its users/{username} doc (from before this fix), strip
+// them out now that they've been safely copied to payrollInfo/{username}.
+export async function scrubLegacyBankFields(username) {
+  await ensureAuthed();
+  const ref = doc(db, "users", username);
+  const snap = await getDoc(ref);
+  if (!snap.exists()) return;
+  const data = snap.data();
+  if (data.bankDetails !== undefined || data.phone !== undefined) {
+    await updateDoc(ref, { bankDetails: deleteField(), phone: deleteField() });
+  }
 }
 
 export const SESSION_KEY = "baristime-session-username";
