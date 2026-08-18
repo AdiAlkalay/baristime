@@ -1,4 +1,4 @@
-import { db, ensureAuthed, auth } from "./firebase";
+import { db, ensureAuthed, auth, addEmployeeToSharedData } from "./firebase";
 import { doc, getDoc, setDoc, updateDoc, deleteField } from "firebase/firestore";
 
 const INVITE_CODE = "CHAPLIN26";
@@ -6,9 +6,15 @@ const DEFAULT_PASSWORD = "1234"; // new users get this, then must change it on f
 const ADMIN_USERNAME = "chaplin";
 const ADMIN_DEFAULT_PASSWORD = "chaplin04";
 
-// 3-40 chars: Hebrew/English letters, digits, dot, dash, underscore.
-function isValidUsername(u) {
-  return /^[A-Za-z0-9\u0590-\u05FF_.-]{3,40}$/.test(u) && u !== "." && u !== "..";
+// Minimal safety only (Firestore document-id constraints) - no character-set
+// or length restrictions beyond that. Per requirement, users may pick any
+// username they like.
+function isSafeUsername(u) {
+  if (!u) return false;
+  if (u === "." || u === "..") return false;
+  if (u.includes("/")) return false;
+  if (u.length > 300) return false; // sanity cap, not a real restriction
+  return true;
 }
 
 function normalizePhone(raw) {
@@ -107,18 +113,27 @@ export async function loginUser(username, password) {
   const hash = await hashPassword(password, u.salt);
   if (hash !== u.hash) throw new Error("שם משתמש או סיסמה שגויים");
   await linkProfile(u);
+  scrubLegacyBankFields(cleanUsername).catch(() => {}); // fire-and-forget cleanup, never blocks login
   return u; // { username, fullName, role, mustChangePassword, profileComplete, employeeId }
 }
 
 // Registers a brand-new regular-user account using a chosen USERNAME (not
 // their full name). Full name, phone, and bank details are collected right
 // after the forced first password change, via completeProfile().
-export async function registerUser(inviteCode, username) {
+// `isFreelancer` is captured right here at registration and stored in
+// payrollInfo (merged, never overwritten by later profile-completion writes).
+//
+// Also creates the matching entry in the shared employees list right here,
+// inside this same function - NOT left to the caller as a separate step.
+// That used to be a real bug: if the caller's follow-up call ever failed or
+// got skipped (closed tab, flaky network), the person ended up with a fully
+// working login but was invisible in the Workers tab, with no obvious error.
+export async function registerUser(inviteCode, username, isFreelancer) {
   await ensureAuthed();
   if ((inviteCode || "").trim() !== INVITE_CODE) throw new Error("קוד הזמנה שגוי");
   const cleanUsername = (username || "").trim();
   if (!cleanUsername) throw new Error("יש להזין שם משתמש");
-  if (!isValidUsername(cleanUsername)) throw new Error("שם משתמש לא תקין (3-40 תווים: אותיות, ספרות, נקודה, מקף וקו תחתון)");
+  if (!isSafeUsername(cleanUsername)) throw new Error("שם משתמש לא תקין");
 
   const ref = doc(db, "users", cleanUsername);
   const existing = await getDoc(ref);
@@ -139,6 +154,15 @@ export async function registerUser(inviteCode, username) {
   };
   await setDoc(ref, record);
   await linkProfile(record);
+  // Needs to happen after linkProfile, since payrollInfo's security rule
+  // checks ownership via the userProfiles/{uid} link just written above.
+  await setDoc(doc(db, "payrollInfo", cleanUsername), {
+    username: cleanUsername,
+    employeeId,
+    isFreelancer: !!isFreelancer,
+  });
+  // Also happens here, not left to the caller - see the function comment above.
+  await addEmployeeToSharedData({ id: employeeId, name: record.fullName, username: cleanUsername, rate: null });
   return record;
 }
 
@@ -165,11 +189,16 @@ export async function completeProfile(username, { fullName, phone, bankDetails }
   const userPatch = { fullName: cleanName, profileComplete: true };
   await updateDoc(ref, userPatch);
 
-  await setDoc(doc(db, "payrollInfo", username), {
-    employeeId: existing.employeeId,
-    phone: cleanPhone,
-    ...cleanBankDetails,
-  });
+  await setDoc(
+    doc(db, "payrollInfo", username),
+    {
+      username,
+      employeeId: existing.employeeId,
+      phone: cleanPhone,
+      ...cleanBankDetails,
+    },
+    { merge: true }
+  );
 
   const updated = { ...existing, ...userPatch, phone: cleanPhone, bankDetails: cleanBankDetails };
   await linkProfile(updated);
@@ -195,11 +224,16 @@ export async function updateUserProfile(username, { fullName, phone, bankDetails
   const userPatch = { fullName: cleanName };
   await updateDoc(ref, userPatch);
 
-  await setDoc(doc(db, "payrollInfo", username), {
-    employeeId: existing.employeeId,
-    phone: cleanPhone,
-    ...cleanBankDetails,
-  });
+  await setDoc(
+    doc(db, "payrollInfo", username),
+    {
+      username,
+      employeeId: existing.employeeId,
+      phone: cleanPhone,
+      ...cleanBankDetails,
+    },
+    { merge: true }
+  );
 
   const updated = { ...existing, ...userPatch, phone: cleanPhone, bankDetails: cleanBankDetails };
   await linkProfile(updated); // keep userProfiles.fullName in sync too
@@ -223,6 +257,14 @@ export async function saveForm101(username, { url, fileName }) {
     { form101Url: url, form101FileName: fileName, form101UploadedAt: new Date().toISOString() },
     { merge: true }
   );
+}
+
+// Admin-only in practice (security rules also allow the owner, but the app
+// only ever calls this from the Workers-tab edit dialog): flips someone's
+// עצמאי/freelancer flag without touching any other payroll field.
+export async function setFreelancerStatus(username, isFreelancer) {
+  await ensureAuthed();
+  await setDoc(doc(db, "payrollInfo", username), { isFreelancer: !!isFreelancer }, { merge: true });
 }
 
 export async function changePassword(username, oldPassword, newPassword) {
@@ -249,6 +291,19 @@ export async function fetchUser(username) {
   return u;
 }
 
+// Read-only lookup by username, WITHOUT linking the current session to that
+// identity. fetchUser() above deliberately re-links the session on every
+// call (that's correct when it's your OWN session being restored) - but an
+// admin looking up someone ELSE's record must never call fetchUser(), or it
+// would silently hijack the admin's own session into that other identity.
+// Used only for admin-side repair/lookup of another person's account.
+export async function fetchUserPublic(username) {
+  await ensureAuthed();
+  const ref = doc(db, "users", username);
+  const snap = await getDoc(ref);
+  return snap.exists() ? snap.data() : null;
+}
+
 // One-time cleanup helper: if this account still has legacy phone/bankDetails
 // fields sitting on its users/{username} doc (from before this fix), strip
 // them out now that they've been safely copied to payrollInfo/{username}.
@@ -261,6 +316,15 @@ export async function scrubLegacyBankFields(username) {
   if (data.bankDetails !== undefined || data.phone !== undefined) {
     await updateDoc(ref, { bankDetails: deleteField(), phone: deleteField() });
   }
+}
+
+// Persists the person's chosen UI language ("he" or "en") onto their own
+// users/{username} doc, so it follows their account across devices/browsers.
+// This is a non-sensitive UI preference, so - unlike bank details/phone - it
+// lives directly on the users doc rather than the restricted payrollInfo one.
+export async function setUserLanguage(username, lang) {
+  await ensureAuthed();
+  await updateDoc(doc(db, "users", username), { language: lang === "en" ? "en" : "he" });
 }
 
 export const SESSION_KEY = "baristime-session-username";

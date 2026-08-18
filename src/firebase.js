@@ -1,7 +1,7 @@
 import { initializeApp } from "firebase/app";
-import { getFirestore, doc, collection, getDoc, onSnapshot, setDoc, runTransaction } from "firebase/firestore";
+import { getFirestore, doc, collection, getDoc, deleteDoc, onSnapshot, setDoc, runTransaction } from "firebase/firestore";
 import { getAuth, signInAnonymously, onAuthStateChanged } from "firebase/auth";
-import { getStorage, ref as storageRef, uploadBytes, getDownloadURL } from "firebase/storage";
+import { getStorage, ref as storageRef, uploadBytes, getDownloadURL, deleteObject } from "firebase/storage";
 
 // Paste your config from Firebase Console -> Project settings -> Your apps -> Web app
 const firebaseConfig = {
@@ -171,6 +171,36 @@ export function subscribeToPayrollInfo(callback) {
   );
 }
 
+// Private, admin-only free-text notes about a worker (e.g. reliability,
+// performance, anything worth remembering) - kept in their own collection so
+// the security rules can lock BOTH read and write to admins only, unlike
+// payrollInfo/employeeRates which the worker themselves can also access.
+export function subscribeToEmployeeNotes(callback) {
+  return onSnapshot(
+    collection(db, "employeeNotes"),
+    (snap) => {
+      const notes = {};
+      snap.forEach((d) => {
+        notes[d.id] = d.data().note ?? "";
+      });
+      callback(notes);
+    },
+    () => {
+      // non-admins are denied by design - just show no notes
+      callback({});
+    }
+  );
+}
+
+export async function setEmployeeNote(employeeId, note) {
+  const trimmed = (note || "").trim();
+  if (!trimmed) {
+    await deleteDoc(doc(db, "employeeNotes", employeeId)).catch(() => {});
+    return;
+  }
+  await setDoc(doc(db, "employeeNotes", employeeId), { note: trimmed });
+}
+
 // Uploads a worker's signed 101 tax form to Storage, at a single fixed path
 // per person (re-uploading replaces the previous file). Returns a download URL.
 // Storage rules restrict this path to that person or an admin - see storage.rules.
@@ -179,4 +209,25 @@ export async function uploadForm101File(username, file) {
   const ref = storageRef(storage, path);
   await uploadBytes(ref, file, { contentType: file.type || "application/octet-stream" });
   return getDownloadURL(ref);
+}
+
+// Full cascading delete of a worker's account, called by an admin removing
+// someone from the roster. Cleans up every doc/file keyed by their identity
+// so nothing orphaned is left behind: the login/credential doc, their bank
+// details, their hourly rate doc, and their uploaded 101 form. Each piece is
+// attempted independently (a missing doc/file is not an error) so a partial
+// failure on one piece doesn't block the others.
+export async function deleteUserAccount(username, employeeId) {
+  await ensureAuthed();
+  const tasks = [];
+  if (username) {
+    tasks.push(deleteDoc(doc(db, "users", username)).catch(() => {}));
+    tasks.push(deleteDoc(doc(db, "payrollInfo", username)).catch(() => {}));
+    tasks.push(deleteObject(storageRef(storage, `form101/${username}`)).catch(() => {}));
+  }
+  if (employeeId) {
+    tasks.push(deleteDoc(doc(db, "employeeRates", employeeId)).catch(() => {}));
+    tasks.push(deleteDoc(doc(db, "employeeNotes", employeeId)).catch(() => {}));
+  }
+  await Promise.all(tasks);
 }

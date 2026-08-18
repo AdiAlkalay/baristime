@@ -1,27 +1,103 @@
-import React, { useState, useEffect, useMemo, useCallback } from "react";
-import { Clock, Plus, Trash2, Users, CalendarDays, FileBarChart, X, LogIn, LogOut, Pencil, Check, ShieldCheck, UserCircle, ArrowRight, Search, ArrowUpDown, Download, ChevronDown, ChevronUp, FileText, Upload } from "lucide-react";
-import { subscribeToData, saveData, addEmployeeToSharedData, updateEmployeeName, subscribeToRates, setEmployeeRate, fetchEmployeeRate, subscribeToPayrollInfo, uploadForm101File, ensureAuthed } from "./firebase";
-import { ensureAdminSeed, loginUser, registerUser, changePassword, completeProfile, updateUserProfile, fetchMyPayrollInfo, saveForm101, fetchUser, SESSION_KEY } from "./auth";
+import React, { useState, useEffect, useMemo, useCallback, useRef } from "react";
+import { Plus, Trash2, Users, CalendarDays, FileBarChart, X, LogIn, LogOut, Pencil, Check, ShieldCheck, UserCircle, ArrowRight, Search, ArrowUpDown, Download, ChevronDown, ChevronUp, FileText, Upload, AlertTriangle, Hourglass, Bell, BellOff, BellRing, Globe } from "lucide-react";
+import { subscribeToData, saveData, addEmployeeToSharedData, updateEmployeeName, subscribeToRates, setEmployeeRate, fetchEmployeeRate, subscribeToPayrollInfo, subscribeToEmployeeNotes, setEmployeeNote, uploadForm101File, deleteUserAccount, ensureAuthed } from "./firebase";
+import { ensureAdminSeed, loginUser, registerUser, changePassword, completeProfile, updateUserProfile, fetchMyPayrollInfo, saveForm101, setFreelancerStatus, fetchUser, fetchUserPublic, scrubLegacyBankFields, SESSION_KEY } from "./auth";
+import { LanguageProvider, useLang } from "./i18n";
 import drbarLogo from "./assets/drbar.png";
 import chaplinLogo from "./assets/chaplin.png";
-import logoImg from "./assets/logo.png";
+// logo.png now lives in /public (needed as a stable root-level path for the
+// favicon + PWA manifest icons too), so it's referenced by URL, not imported.
+const logoImg = "/logo.png";
 
 const COLORS = {
-  ink: "#23211D",
-  paper: "#F6F1E6",
-  paperDeep: "#EDE6D6",
-  brass: "#B8902E",
-  brassDark: "#8F6E1F",
+  ink: "#3A2A1C",
+  paper: "#F7EFDD",
+  paperDeep: "#EDDFC0",
+  brass: "#8e7d34",
+  brassDark: "#9C6A42",
   green: "#4F6F52",
-  rust: "#A34A3C",
-  text: "#2B2822",
-  muted: "#8A8171",
-  border: "#DBD1B9",
+  rust: "#A8492E",
+  text: "#3A2A1C",
+  muted: "#9C8867",
+  border: "#D8BF96",
+  // A distinct, more muted amber for "please read this" banners/badges -
+  // kept separate from `brass` so vivid orange stays reserved for primary
+  // action buttons only, and the eye can tell CTA from notice at a glance.
+  warnBg: "#F1E3C4",
+  warnBorder: "#BF9A5C",
 };
 
-const FONT_IMPORT = "@import url('https://fonts.googleapis.com/css2?family=Alef:wght@400;700&family=Suez+One&family=JetBrains+Mono:wght@500;700&display=swap');";
+const FONT_IMPORT = "@import url('https://fonts.googleapis.com/css2?family=Alef:wght@400;700&family=Heebo:wght@400;700;800&family=Forum&family=JetBrains+Mono:wght@500;700&display=swap');";
+// Licensed Futura font file (place it at public/fonts/Futura-Thin.ttf - see the
+// chat for exact instructions). Heebo is the fallback for browsers/builds
+// where that file isn't present yet, so the app never breaks if it's missing.
+const CUSTOM_FONT_FACE = `
+  @font-face {
+    font-family: 'Futura Thin Hebrew';
+    src: url('/fonts/Futura-Thin.ttf') format('truetype');
+    font-weight: 100 400;
+    font-style: normal;
+    font-display: swap;
+  }
+  @font-face {
+    font-family: 'Forum Local';
+    src: url('/fonts/Forum-Regular.ttf') format('truetype');
+    font-weight: 400;
+    font-style: normal;
+    font-display: swap;
+  }
+`;
 const BODY_FONT = "'Alef','Segoe UI',sans-serif";
-const TITLE_FONT = "'Suez One','Alef','Segoe UI',serif";
+const TITLE_FONT = "'Futura Thin Hebrew','Heebo','Alef','Segoe UI',sans-serif";
+// Forum - used specifically for the "BarisTime" brand wordmark itself
+// (Latin-only font, never applied to Hebrew text). Prefers the licensed
+// local file (place it at public/fonts/Forum-Regular.ttf - see chat), with
+// Google's hosted Forum as a fallback if that file isn't present yet.
+const BRAND_FONT = "'Forum Local','Forum', serif";
+// Forum only ships a single (regular) weight - there is no true "Forum
+// Bold" face - so fontWeight 700 here triggers the browser's synthetic/
+// faux-bold rendering. Still looks correctly bold, just not from a real
+// bold font file.
+
+// Text sitting directly on the login/register background photo (no white
+// card behind it anymore) needs to be light with a shadow to stay legible
+// against a photo of varying brightness.
+const ON_PHOTO_TEXT = "#fff";
+const ON_PHOTO_MUTED = "#E7DFC9";
+const ON_PHOTO_SHADOW = "0 1px 6px rgba(0,0,0,0.65)";
+
+// Shared by every top-level screen (AuthShell + MainApp) so hover/focus/shadow
+// treatment stays identical everywhere instead of drifting between two
+// separately-hand-maintained <style> blocks.
+const BASE_CSS = `
+  ${FONT_IMPORT}
+  ${CUSTOM_FONT_FACE}
+  * { box-sizing: border-box; }
+  .mono { font-family: 'JetBrains Mono', 'Courier New', monospace; }
+  .title-font { font-family: ${TITLE_FONT}; letter-spacing: 0.3px; }
+  input, select, textarea { font-family: inherit; }
+  input:focus, select:focus, textarea:focus {
+    outline: none;
+    border-color: ${COLORS.brass} !important;
+    box-shadow: 0 0 0 3px ${COLORS.brass}2E;
+  }
+  ::selection { background: ${COLORS.brass}55; }
+
+  .biz-btn { transition: transform 120ms ease, box-shadow 120ms ease, background-color 120ms ease, border-color 120ms ease; }
+  .biz-btn:hover { transform: translateY(-1px); }
+  .biz-btn:active { transform: translateY(0); }
+  .biz-btn-primary:hover { background: #4a3524; }
+  .biz-btn-brass:hover { background: #786a2c; box-shadow: 0 3px 10px rgba(142,125,52,0.35); }
+  .biz-btn-green:hover { background: #45604a; }
+  .biz-btn-danger:hover { background: rgba(168,73,46,0.08); }
+  .biz-btn-ghost:hover { background: ${COLORS.paperDeep}; border-color: ${COLORS.brassDark}; }
+
+  .hoverable { transition: box-shadow 150ms ease, transform 150ms ease; }
+  .hoverable:hover { box-shadow: 0 4px 12px rgba(58,42,28,0.14); transform: translateY(-1px); }
+
+  @keyframes skeleton-pulse { 0%,100% { opacity: 0.55; } 50% { opacity: 1; } }
+  .skeleton { background: ${COLORS.paperDeep}; border-radius: 8px; animation: skeleton-pulse 1.4s ease-in-out infinite; }
+`;
 
 function uid() {
   return Math.random().toString(36).slice(2, 10);
@@ -92,12 +168,33 @@ function monthLabel(key) {
   return new Date(y, m - 1, 1).toLocaleDateString("he-IL", { month: "long", year: "numeric" });
 }
 
+// Groups an already-sorted list of events into [monthKey, events[]] pairs,
+// preserving the incoming order (so a descending-sorted list stays
+// descending, month by month, latest month first).
+function groupByMonth(list) {
+  const order = [];
+  const groups = {};
+  for (const ev of list) {
+    const k = monthKey(ev.date);
+    if (!groups[k]) {
+      groups[k] = [];
+      order.push(k);
+    }
+    groups[k].push(ev);
+  }
+  return order.map((k) => [k, groups[k]]);
+}
+
 // Shared by SummaryTab and the Workers-tab export: totals per employee for one month.
+// Pending (not-yet-approved) join requests are excluded entirely - they
+// haven't actually worked the event yet, and shouldn't inflate day counts
+// or show up as a phantom zero-hour row in anyone's summary.
 function computeMonthSummary(events, selMonth, rates) {
   const monthEvents = events.filter((e) => monthKey(e.date) === selMonth);
   const map = {};
   for (const ev of monthEvents) {
     for (const rec of ev.records) {
+      if (rec.status === "pending") continue;
       const { hours, pay, effRate } = recordPay(rec, rates?.[rec.employeeId]);
       if (!map[rec.employeeId]) map[rec.employeeId] = { hours: 0, pay: 0, byEvent: [], days: new Set() };
       const entry = map[rec.employeeId];
@@ -109,6 +206,55 @@ function computeMonthSummary(events, selMonth, rates) {
   }
   Object.values(map).forEach((v) => { v.dayCount = v.days.size; });
   return map;
+}
+
+// Deterministic numeric "card/tag" id derived from the employee's internal
+// id. Michpal's attendance-file spec requires every row's card-identifier
+// field to be numeric (see "הגדרת מבנה קובץ נתוני נוכחות", section 3) - but
+// our employee ids are random alphanumeric strings, not numbers. This hashes
+// the id down to a stable 6-digit number so the same worker always gets the
+// same card number across exports, with zero extra setup required.
+function michpalCardId(employeeId) {
+  let hash = 0;
+  for (let i = 0; i < employeeId.length; i++) {
+    hash = (hash * 31 + employeeId.charCodeAt(i)) % 999999;
+  }
+  return String(hash).padStart(6, "0");
+}
+
+// "yyyy-mm-dd" -> "dd/mm/yyyy", the date format the Michpal spec requires.
+function fmtDateForMichpal(dateStr) {
+  const [y, m, d] = (dateStr || "").split("-");
+  return `${d}/${m}/${y}`;
+}
+
+// Builds one Michpal-format attendance row per actual clock punch
+// (check-in / check-out) for one worker within one month - card id, date
+// (dd/mm/yyyy), time (hh:mm:ss), and the standard action code (0 = כניסה,
+// 1 = יציאה), sorted by date then time then action code, exactly as section
+// 3+5 of the spec describe for a CSV-style file. Manually-entered
+// total-hours records have no real clock timestamps to report and are
+// skipped - there's no way to reconstruct genuine in/out punches for those.
+function buildMichpalAttendanceRows(events, employeeId, selMonth) {
+  const cardId = michpalCardId(employeeId);
+  const rows = [];
+  events
+    .filter((ev) => monthKey(ev.date) === selMonth)
+    .forEach((ev) => {
+      const rec = ev.records.find((r) => r.employeeId === employeeId && r.status !== "pending");
+      if (!rec) return;
+      const date = fmtDateForMichpal(ev.date);
+      if (rec.checkIn) rows.push([cardId, date, `${rec.checkIn}:00`, "0"]);
+      if (rec.checkOut) rows.push([cardId, date, `${rec.checkOut}:00`, "1"]);
+    });
+  rows.sort((a, b) => {
+    const sortKey = (row) => {
+      const [d, m, y] = row[1].split("/");
+      return `${y}${m}${d}${row[2]}${row[3]}`;
+    };
+    return sortKey(a).localeCompare(sortKey(b));
+  });
+  return rows;
 }
 
 function downloadBlob(blob, filename) {
@@ -286,7 +432,12 @@ export default function App() {
         const savedUsername = window.localStorage.getItem(SESSION_KEY);
         if (savedUsername) {
           const u = await fetchUser(savedUsername);
-          if (u) setSession(u);
+          if (u) {
+            setSession(u);
+            // Opportunistic one-time cleanup for accounts created before bank
+            // details/phone moved to their own restricted collection.
+            scrubLegacyBankFields(savedUsername).catch(() => {});
+          }
         }
       } catch (e) {
         // ignore, just show login
@@ -299,6 +450,7 @@ export default function App() {
   const handleLoggedIn = (user) => {
     window.localStorage.setItem(SESSION_KEY, user.username);
     setSession(user);
+    scrubLegacyBankFields(user.username).catch(() => {});
   };
 
   // Used by the personal page after a successful profile edit, to keep the
@@ -316,62 +468,99 @@ export default function App() {
   if (checking) {
     return (
       <div dir="rtl" style={{ minHeight: "100vh", width: "100%", background: COLORS.paper, display: "flex", alignItems: "center", justifyContent: "center", fontFamily: BODY_FONT }}>
-        <div className="mono" style={{ color: COLORS.muted }}>טוען…</div>
+        <style>{BASE_CSS}</style>
+        <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 12 }}>
+          <div className="skeleton" style={{ width: 72, height: 72, borderRadius: "50%" }} />
+          <div className="skeleton" style={{ width: 140, height: 14, borderRadius: 6 }} />
+        </div>
       </div>
     );
   }
 
+  let body;
   if (!session) {
-    return screen === "login" ? (
+    body = screen === "login" ? (
       <LoginScreen onLoggedIn={handleLoggedIn} onGoRegister={() => setScreen("register")} />
     ) : (
       <RegisterScreen onRegistered={handleLoggedIn} onGoLogin={() => setScreen("login")} />
     );
-  }
-
-  if (session.mustChangePassword) {
-    return (
+  } else if (session.mustChangePassword) {
+    body = (
       <ForceChangePasswordScreen
         session={session}
         onDone={(updated) => setSession(updated)}
         onLogout={handleLogout}
       />
     );
-  }
-
-  // Strict === false so accounts that predate this field (e.g. the seeded
-  // admin, or anyone already fully registered) are never forced through it.
-  if (session.profileComplete === false) {
-    return (
+  } else if (session.profileComplete === false) {
+    // Strict === false so accounts that predate this field (e.g. the seeded
+    // admin, or anyone already fully registered) are never forced through it.
+    body = (
       <CompleteProfileScreen
         session={session}
         onDone={(updated) => setSession(updated)}
         onLogout={handleLogout}
       />
     );
+  } else {
+    body = <MainApp session={session} onLogout={handleLogout} onUpdateSession={handleUpdateSession} />;
   }
 
-  return <MainApp session={session} onLogout={handleLogout} onUpdateSession={handleUpdateSession} />;
+  return (
+    <LanguageProvider sessionUsername={session?.username} sessionLang={session?.language}>
+      {body}
+    </LanguageProvider>
+  );
+}
+
+function LanguageToggle({ style }) {
+  const { lang, toggleLang, t } = useLang();
+  return (
+    <button
+      onClick={toggleLang}
+      style={{
+        background: "none", border: "1px solid rgba(255,255,255,0.45)", borderRadius: 6,
+        padding: "5px 10px", cursor: "pointer", color: "#fff", fontSize: 12, fontWeight: 700,
+        display: "flex", alignItems: "center", gap: 5,
+        ...style,
+      }}
+    >
+      <Globe size={13} />
+      {lang === "he" ? t("switchToEnglish") : t("switchToHebrew")}
+    </button>
+  );
 }
 
 function AuthShell({ children }) {
+  const { t, dir } = useLang();
   return (
-    <div dir="rtl" style={{ minHeight: "100vh", width: "100%", background: COLORS.paper, display: "flex", alignItems: "center", justifyContent: "center", padding: 20, fontFamily: BODY_FONT }}>
-      <style>{`
-        ${FONT_IMPORT}
-        * { box-sizing: border-box; }
-        .mono { font-family: 'JetBrains Mono', 'Courier New', monospace; }
-        .title-font { font-family: ${TITLE_FONT}; }
-      `}</style>
+    <div
+      dir={dir}
+      style={{
+        minHeight: "100vh", width: "100%",
+        backgroundColor: "#14120f",
+        backgroundImage: "linear-gradient(180deg, rgba(20,15,10,0.55) 0%, rgba(20,15,10,0.25) 35%, rgba(20,15,10,0.65) 100%), url('/back.png')",
+        backgroundSize: "cover, cover",
+        backgroundPosition: "center, center",
+        backgroundRepeat: "no-repeat, no-repeat",
+        display: "flex", alignItems: "flex-start", justifyContent: "center",
+        padding: "56px 20px 48px", fontFamily: BODY_FONT,
+        position: "relative",
+      }}
+    >
+      <style>{BASE_CSS}</style>
+      <div style={{ position: "fixed", top: 16, insetInlineStart: 16, zIndex: 50 }}>
+        <LanguageToggle />
+      </div>
       <div style={{ width: "100%", maxWidth: 360 }}>
-        <div style={{ textAlign: "center", marginBottom: 22 }}>
-          <div style={{ width: 52, height: 52, borderRadius: "50%", border: `2px solid ${COLORS.brass}`, display: "flex", alignItems: "center", justifyContent: "center", margin: "0 auto 10px" }}>
-            <Clock size={24} color={COLORS.brass} />
+        <div style={{ textAlign: "center", marginBottom: 26 }}>
+          <div style={{ width: 68, height: 68, borderRadius: 0, border: "2px solid #fff", overflow: "hidden", margin: "0 auto 22px", boxShadow: "0 4px 18px rgba(0,0,0,0.5)" }}>
+            <img src={logoImg} alt="BarisTime" style={{ width: "100%", height: "100%", objectFit: "cover" }} />
           </div>
-          <div className="title-font" style={{ fontWeight: 400, fontSize: 24, color: COLORS.text }}>BarisTime</div>
-          <div style={{ fontSize: 12.5, color: COLORS.muted }}>מעקב שעות עבודה לאירועים</div>
+          <div style={{ fontFamily: BRAND_FONT, fontWeight: 400, fontSize: 30, color: ON_PHOTO_TEXT, textShadow: "0 2px 10px rgba(0,0,0,0.65)", letterSpacing: 1, textTransform: "uppercase" }}>BarisTime</div>
+          <div style={{ fontSize: 12.5, color: ON_PHOTO_MUTED, textShadow: ON_PHOTO_SHADOW }}>{t("appTagline")}</div>
         </div>
-        <Card>{children}</Card>
+        {children}
       </div>
     </div>
   );
@@ -392,6 +581,7 @@ function ErrorMsg({ text }) {
 }
 
 function LoginScreen({ onLoggedIn, onGoRegister }) {
+  const { t } = useLang();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
@@ -412,26 +602,27 @@ function LoginScreen({ onLoggedIn, onGoRegister }) {
 
   return (
     <AuthShell>
-      <div className="title-font" style={{ fontSize: 17, marginBottom: 14 }}>התחברות</div>
       <ErrorMsg text={error} />
-      <FieldInput placeholder="שם משתמש" value={username} onChange={(e) => setUsername(e.target.value)} onKeyDown={(e) => e.key === "Enter" && submit()} />
-      <FieldInput placeholder="סיסמה" type="password" value={password} onChange={(e) => setPassword(e.target.value)} onKeyDown={(e) => e.key === "Enter" && submit()} />
-      <Btn variant="brass" style={{ width: "100%", justifyContent: "center", marginBottom: 10 }} onClick={submit}>
-        {busy ? "מתחבר/ת…" : "התחברות"}
+      <FieldInput placeholder={t("username")} value={username} onChange={(e) => setUsername(e.target.value)} onKeyDown={(e) => e.key === "Enter" && submit()} />
+      <FieldInput placeholder={t("password")} type="password" value={password} onChange={(e) => setPassword(e.target.value)} onKeyDown={(e) => e.key === "Enter" && submit()} />
+      <Btn variant="brass" style={{ width: "50%", margin: "0 auto 10px", justifyContent: "center", display: "flex" }} onClick={submit}>
+        {busy ? t("loggingIn") : t("login")}
       </Btn>
       <button
         onClick={onGoRegister}
-        style={{ width: "100%", background: "none", border: "none", color: COLORS.muted, fontSize: 13, textDecoration: "underline", cursor: "pointer" }}
+        style={{ width: "100%", background: "none", border: "none", color: ON_PHOTO_MUTED, textShadow: ON_PHOTO_SHADOW, fontSize: 13, fontWeight: 700, textDecoration: "underline", cursor: "pointer" }}
       >
-        עובד/ת חדש/ה? הרשמה עם קוד הזמנה
+        {t("newWorkerGoRegister")}
       </button>
     </AuthShell>
   );
 }
 
 function RegisterScreen({ onRegistered, onGoLogin }) {
+  const { t } = useLang();
   const [inviteCode, setInviteCode] = useState("");
   const [username, setUsername] = useState("");
+  const [isFreelancer, setIsFreelancer] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -439,10 +630,9 @@ function RegisterScreen({ onRegistered, onGoLogin }) {
     setError("");
     setBusy(true);
     try {
-      const user = await registerUser(inviteCode, username);
-      // also add this person as a placeholder employee (real name is set once
-      // they complete their profile) so they show up in events/summary right away
-      await addEmployeeToSharedData({ id: user.employeeId, name: user.fullName, rate: null });
+      const user = await registerUser(inviteCode, username, isFreelancer);
+      // registerUser() already adds the matching employees-list entry itself
+      // now, atomically with the rest of registration.
       onRegistered(user);
     } catch (e) {
       setError(e.message || "שגיאה בהרשמה");
@@ -453,25 +643,30 @@ function RegisterScreen({ onRegistered, onGoLogin }) {
 
   return (
     <AuthShell>
-      <div className="title-font" style={{ fontSize: 17, marginBottom: 4 }}>הרשמה</div>
-      <div style={{ fontSize: 12.5, color: COLORS.muted, marginBottom: 14 }}>הסיסמה הראשונית תהיה <span className="mono">1234</span>, ותצטרך/י להחליף אותה ולהשלים פרטים אישיים בכניסה הראשונה.</div>
+      <div className="title-font" style={{ fontSize: 17, marginBottom: 4, color: ON_PHOTO_TEXT, textShadow: ON_PHOTO_SHADOW }}>{t("register")}</div>
+      <div style={{ fontSize: 12.5, color: ON_PHOTO_MUTED, textShadow: ON_PHOTO_SHADOW, marginBottom: 14 }}>{t("registerIntro1")} <span className="mono">1234</span>, {t("registerIntro2")}</div>
       <ErrorMsg text={error} />
-      <FieldInput placeholder="קוד הזמנה" value={inviteCode} onChange={(e) => setInviteCode(e.target.value)} />
-      <FieldInput placeholder="שם משתמש" value={username} onChange={(e) => setUsername(e.target.value)} onKeyDown={(e) => e.key === "Enter" && submit()} />
+      <FieldInput placeholder={t("inviteCode")} value={inviteCode} onChange={(e) => setInviteCode(e.target.value)} />
+      <FieldInput placeholder={t("username")} value={username} onChange={(e) => setUsername(e.target.value)} onKeyDown={(e) => e.key === "Enter" && submit()} />
+      <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, color: ON_PHOTO_TEXT, textShadow: ON_PHOTO_SHADOW, marginBottom: 14, cursor: "pointer", userSelect: "none" }}>
+        <input type="checkbox" checked={isFreelancer} onChange={(e) => setIsFreelancer(e.target.checked)} style={{ cursor: "pointer" }} />
+        {t("imFreelancer")}
+      </label>
       <Btn variant="brass" style={{ width: "100%", justifyContent: "center", marginBottom: 10 }} onClick={submit}>
-        {busy ? "נרשם/ת…" : "הרשמה"}
+        {busy ? t("registering") : t("register")}
       </Btn>
       <button
         onClick={onGoLogin}
-        style={{ width: "100%", background: "none", border: "none", color: COLORS.muted, fontSize: 13, textDecoration: "underline", cursor: "pointer" }}
+        style={{ width: "100%", background: "none", border: "none", color: ON_PHOTO_MUTED, textShadow: ON_PHOTO_SHADOW, fontSize: 13, textDecoration: "underline", cursor: "pointer" }}
       >
-        כבר יש לך משתמש? התחברות
+        {t("alreadyHaveAccount")}
       </button>
     </AuthShell>
   );
 }
 
 function ForceChangePasswordScreen({ session, onDone, onLogout }) {
+  const { t } = useLang();
   const [oldPassword, setOldPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
@@ -497,20 +692,20 @@ function ForceChangePasswordScreen({ session, onDone, onLogout }) {
 
   return (
     <AuthShell>
-      <div className="title-font" style={{ fontSize: 17, marginBottom: 4 }}>נדרש שינוי סיסמה</div>
-      <div style={{ fontSize: 12.5, color: COLORS.muted, marginBottom: 14 }}>זו הכניסה הראשונה שלך — יש להחליף את הסיסמה הראשונית לפני שממשיכים.</div>
+      <div className="title-font" style={{ fontSize: 17, marginBottom: 4, color: ON_PHOTO_TEXT, textShadow: ON_PHOTO_SHADOW }}>{t("passwordChangeRequired")}</div>
+      <div style={{ fontSize: 12.5, color: ON_PHOTO_MUTED, textShadow: ON_PHOTO_SHADOW, marginBottom: 14 }}>{t("passwordChangeIntro")}</div>
       <ErrorMsg text={error} />
-      <FieldInput placeholder="הסיסמה הנוכחית (1234)" type="password" value={oldPassword} onChange={(e) => setOldPassword(e.target.value)} />
-      <FieldInput placeholder="סיסמה חדשה" type="password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} />
-      <FieldInput placeholder="אימות סיסמה חדשה" type="password" value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} onKeyDown={(e) => e.key === "Enter" && submit()} />
+      <FieldInput placeholder={t("currentPasswordDefault")} type="password" value={oldPassword} onChange={(e) => setOldPassword(e.target.value)} />
+      <FieldInput placeholder={t("newPassword")} type="password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} />
+      <FieldInput placeholder={t("confirmNewPassword")} type="password" value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} onKeyDown={(e) => e.key === "Enter" && submit()} />
       <Btn variant="brass" style={{ width: "100%", justifyContent: "center", marginBottom: 10 }} onClick={submit}>
-        {busy ? "מעדכן/ת…" : "עדכון סיסמה"}
+        {busy ? t("updating") : t("updatePassword")}
       </Btn>
       <button
         onClick={onLogout}
-        style={{ width: "100%", background: "none", border: "none", color: COLORS.muted, fontSize: 13, textDecoration: "underline", cursor: "pointer" }}
+        style={{ width: "100%", background: "none", border: "none", color: ON_PHOTO_MUTED, textShadow: ON_PHOTO_SHADOW, fontSize: 13, textDecoration: "underline", cursor: "pointer" }}
       >
-        התנתקות
+        {t("logout")}
       </button>
     </AuthShell>
   );
@@ -520,6 +715,7 @@ function ForceChangePasswordScreen({ session, onDone, onLogout }) {
 // with profileComplete === false. Collects full name, phone, and bank
 // details, then marks the profile complete and syncs the shared employee name.
 function CompleteProfileScreen({ session, onDone, onLogout }) {
+  const { t } = useLang();
   const [fullName, setFullName] = useState("");
   const [phone, setPhone] = useState("");
   const [bankNumber, setBankNumber] = useState("");
@@ -550,33 +746,33 @@ function CompleteProfileScreen({ session, onDone, onLogout }) {
 
   return (
     <AuthShell>
-      <div className="title-font" style={{ fontSize: 17, marginBottom: 4 }}>השלמת פרטים אישיים</div>
-      <div style={{ fontSize: 12.5, color: COLORS.muted, marginBottom: 14 }}>נותר להשלים את הפרטים האישיים ופרטי חשבון הבנק לפני שממשיכים.</div>
+      <div className="title-font" style={{ fontSize: 17, marginBottom: 4, color: ON_PHOTO_TEXT, textShadow: ON_PHOTO_SHADOW }}>{t("completeProfileTitle")}</div>
+      <div style={{ fontSize: 12.5, color: ON_PHOTO_MUTED, textShadow: ON_PHOTO_SHADOW, marginBottom: 14 }}>{t("completeProfileIntro")}</div>
       <ErrorMsg text={error} />
-      <FieldInput placeholder="שם מלא בעברית" value={fullName} onChange={(e) => setFullName(e.target.value)} />
+      <FieldInput placeholder={t("fullNameHebrew")} value={fullName} onChange={(e) => setFullName(e.target.value)} />
       <FieldInput
-        placeholder="מספר טלפון (לדוגמה 0501234567)"
+        placeholder={t("phonePlaceholder")}
         value={phone}
         onChange={(e) => setPhone(e.target.value)}
         inputMode="tel"
       />
 
-      <div className="title-font" style={{ fontSize: 14, color: COLORS.muted, margin: "10px 0 8px" }}>פרטי חשבון בנק</div>
+      <div style={{ fontWeight: 700, fontSize: 14, color: ON_PHOTO_MUTED, textShadow: ON_PHOTO_SHADOW, margin: "10px 0 8px" }}>{t("bankDetails")}</div>
       <FieldInput
-        placeholder="מספר בנק (1-2 ספרות)"
+        placeholder={t("bankNumberPlaceholder")}
         value={bankNumber}
         onChange={(e) => setBankNumber(e.target.value)}
         inputMode="numeric"
         maxLength={2}
       />
       <FieldInput
-        placeholder="מספר סניף"
+        placeholder={t("branchNumberPlaceholder")}
         value={branchNumber}
         onChange={(e) => setBranchNumber(e.target.value)}
         inputMode="numeric"
       />
       <FieldInput
-        placeholder="מספר חשבון"
+        placeholder={t("accountNumberPlaceholder")}
         value={accountNumber}
         onChange={(e) => setAccountNumber(e.target.value)}
         onKeyDown={(e) => e.key === "Enter" && submit()}
@@ -584,20 +780,21 @@ function CompleteProfileScreen({ session, onDone, onLogout }) {
       />
 
       <Btn variant="brass" style={{ width: "100%", justifyContent: "center", marginBottom: 10 }} onClick={submit}>
-        {busy ? "שומר/ת…" : "שמירה והמשך"}
+        {busy ? t("saving") : t("saveAndContinue")}
       </Btn>
-      <div style={{ fontSize: 11.5, color: COLORS.muted, marginBottom: 10 }}>את/ה תוכל/י להעלות את טופס 101 מהאזור האישי מיד לאחר מכן.</div>
+      <div style={{ fontSize: 11.5, color: ON_PHOTO_MUTED, textShadow: ON_PHOTO_SHADOW, marginBottom: 10 }}>{t("form101LaterHint")}</div>
       <button
         onClick={onLogout}
-        style={{ width: "100%", background: "none", border: "none", color: COLORS.muted, fontSize: 13, textDecoration: "underline", cursor: "pointer" }}
+        style={{ width: "100%", background: "none", border: "none", color: ON_PHOTO_MUTED, textShadow: ON_PHOTO_SHADOW, fontSize: 13, textDecoration: "underline", cursor: "pointer" }}
       >
-        התנתקות
+        {t("logout")}
       </button>
     </AuthShell>
   );
 }
 
 function MainApp({ session, onLogout, onUpdateSession }) {
+  const { t, dir } = useLang();
   const [data, setData] = useState({ employees: [], events: [] });
   const [loaded, setLoaded] = useState(false);
   const [tab, setTab] = useState("events");
@@ -608,6 +805,57 @@ function MainApp({ session, onLogout, onUpdateSession }) {
   const isAdmin = role === "admin";
   const [rates, setRates] = useState({});
   const [payrollByUsername, setPayrollByUsername] = useState({});
+  const [notesByEmployeeId, setNotesByEmployeeId] = useState({});
+  const [myFreelancer, setMyFreelancer] = useState(false);
+  const [toast, setToast] = useState(null);
+  const [notifPermission, setNotifPermission] = useState(
+    typeof Notification !== "undefined" ? Notification.permission : "unsupported"
+  );
+
+  // Auto-dismiss the in-app "new event" toast after a few seconds.
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 6000);
+    return () => clearTimeout(t);
+  }, [toast]);
+
+  const requestNotifPermission = useCallback(async () => {
+    if (typeof Notification === "undefined") return;
+    try {
+      const perm = await Notification.requestPermission();
+      setNotifPermission(perm);
+    } catch (e) {
+      // ignore
+    }
+  }, []);
+
+  // Fired whenever a brand-new event shows up in the live data (see the
+  // subscribeToData effect below). Always shows the in-app toast (works
+  // regardless of permission, as long as the tab is open); additionally
+  // fires a real OS-level notification if the person has granted permission
+  // - that one also shows while the tab is just in the background.
+  const notifyNewEvent = useCallback((ev) => {
+    const msg = `${t("newEvent")}: ${ev.name} (${fmtDate(ev.date)})`;
+    setToast(msg);
+    if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+      try {
+        new Notification(`BarisTime — ${t("newEvent")}`, { body: msg, icon: "/logo.png", tag: `baristime-event-${ev.id}` });
+      } catch (e) {
+        // ignore - some browsers (esp. iOS Safari outside an installed PWA) don't support this
+      }
+    }
+  }, [t]);
+
+  // Only relevant for regular users, and only needed for the freelancer
+  // reminder banner - a single one-off read of their own payroll doc.
+  useEffect(() => {
+    if (isAdmin) return;
+    let cancelled = false;
+    fetchMyPayrollInfo(session.username)
+      .then((p) => { if (!cancelled) setMyFreelancer(!!p?.isFreelancer); })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [isAdmin, session.username]);
 
   // Rates and payroll info are only readable by admins per the security
   // rules - regular users simply never subscribe.
@@ -623,6 +871,20 @@ function MainApp({ session, onLogout, onUpdateSession }) {
     return () => unsub && unsub();
   }, [isAdmin]);
 
+  useEffect(() => {
+    if (!isAdmin) return;
+    const unsub = subscribeToEmployeeNotes((n) => setNotesByEmployeeId(n));
+    return () => unsub && unsub();
+  }, [isAdmin]);
+
+  const updateNote = useCallback(async (employeeId, note) => {
+    try {
+      await setEmployeeNote(employeeId, note);
+    } catch (e) {
+      console.error("Failed to set note", e);
+    }
+  }, []);
+
   // Re-key payroll info by employeeId (each doc carries its own employeeId)
   // so the Workers tab can join it against the employees list.
   const payrollByEmployeeId = useMemo(() => {
@@ -633,6 +895,51 @@ function MainApp({ session, onLogout, onUpdateSession }) {
     return map;
   }, [payrollByUsername]);
 
+  // Self-heals a real bug: registration used to create a person's login
+  // (users/{username}) and their entry in the shared employees list as two
+  // separate steps. If the second step ever failed or got skipped (closed
+  // tab, flaky network right after registering), the person ended up with a
+  // fully working login but stayed invisible in the Workers/Events/Summary
+  // tabs, with no visible error anywhere. registerUser() now does both in
+  // one step going forward, but this repairs anyone already stuck from
+  // before that fix - whenever the admin has both lists loaded, any
+  // registered username missing from the employees array gets added back.
+  const repairingRef = useRef(false);
+  useEffect(() => {
+    if (!isAdmin || !loaded || repairingRef.current) return;
+    const existingIds = new Set(data.employees.map((e) => e.id));
+    const missing = Object.values(payrollByUsername).filter(
+      (p) => p.employeeId && !existingIds.has(p.employeeId)
+    );
+    if (!missing.length) return;
+    repairingRef.current = true;
+    (async () => {
+      for (const p of missing) {
+        try {
+          // fetchUserPublic (not fetchUser!) - must never re-link the admin's
+          // own session to someone else's identity while looking them up.
+          const u = await fetchUserPublic(p.username);
+          const name = u?.fullName || p.username;
+          await addEmployeeToSharedData({ id: p.employeeId, name, username: p.username, rate: null });
+          console.warn(`BarisTime: repaired missing employees-list entry for "${p.username}".`);
+        } catch (e) {
+          console.error("Failed to repair missing employee", p.username, e);
+        }
+      }
+      repairingRef.current = false;
+    })();
+  }, [isAdmin, loaded, payrollByUsername, data.employees]);
+
+  // Resolves an employee's username for cascading delete: prefer the
+  // username stored directly on the employee record (new registrations),
+  // falling back to a reverse lookup through payrollInfo (older records
+  // that predate storing username on the employee entry).
+  const resolveUsername = useCallback((emp) => {
+    if (emp.username) return emp.username;
+    const found = Object.entries(payrollByUsername).find(([, p]) => p.employeeId === emp.id);
+    return found ? found[0] : null;
+  }, [payrollByUsername]);
+
   const updateRate = useCallback(async (employeeId, rate) => {
     try {
       await setEmployeeRate(employeeId, rate);
@@ -641,17 +948,31 @@ function MainApp({ session, onLogout, onUpdateSession }) {
     }
   }, []);
 
-  // Load + live-sync from Firestore (updates instantly when any device saves)
+  // Load + live-sync from Firestore (updates instantly when any device saves).
+  // Also detects brand-new events appearing in the live stream (compared to
+  // the previous snapshot) to trigger the "new event" toast/notification
+  // below - but only for regular users (the admin who just created it
+  // doesn't need to be told), and never on the very first snapshot after
+  // login (that would notify about every pre-existing event at once).
+  const seenEventIdsRef = useRef(null);
   useEffect(() => {
     const unsubscribe = subscribeToData((remote) => {
       if (remote) {
-        setData((prev) => ({ employees: remote.employees || [], events: remote.events || [] }));
+        const incomingEvents = remote.events || [];
+        if (!isAdmin) {
+          if (seenEventIdsRef.current) {
+            const newlyAdded = incomingEvents.filter((ev) => !seenEventIdsRef.current.has(ev.id));
+            newlyAdded.forEach((ev) => notifyNewEvent(ev));
+          }
+          seenEventIdsRef.current = new Set(incomingEvents.map((ev) => ev.id));
+        }
+        setData((prev) => ({ employees: remote.employees || [], events: incomingEvents }));
         setActiveEventId((cur) => cur || (remote.events && remote.events[0] ? remote.events[0].id : null));
       }
       setLoaded(true);
     });
     return () => unsubscribe();
-  }, []);
+  }, [isAdmin, notifyNewEvent]);
 
   // Save (debounced) to Firestore so every device sees the same data
   useEffect(() => {
@@ -668,19 +989,35 @@ function MainApp({ session, onLogout, onUpdateSession }) {
     return () => clearTimeout(t);
   }, [data, loaded]);
 
-  const addEmployee = useCallback((name, rate, explicitId) => {
-    const id = explicitId || uid();
-    setData((d) => ({ ...d, employees: [...d.employees, { id, name }] }));
-    if (rate) setEmployeeRate(id, rate).catch((e) => console.error(e));
-  }, []);
-
-  const removeEmployee = useCallback((id) => {
+  // Cascading delete: removes the worker from the shared roster/events
+  // locally right away (snappy UI), then deletes their login credentials,
+  // bank details, hourly rate, and uploaded 101 form from Firestore/Storage.
+  const removeEmployee = useCallback((emp) => {
     setData((d) => ({
       ...d,
-      employees: d.employees.filter((e) => e.id !== id),
-      events: d.events.map((ev) => ({ ...ev, records: ev.records.filter((r) => r.employeeId !== id) })),
+      employees: d.employees.filter((e) => e.id !== emp.id),
+      events: d.events.map((ev) => ({ ...ev, records: ev.records.filter((r) => r.employeeId !== emp.id) })),
     }));
-  }, []);
+    const username = resolveUsername(emp);
+    deleteUserAccount(username, emp.id).catch((e) => console.error("Failed to fully delete user account", e));
+  }, [resolveUsername]);
+
+  // Admin editing another worker's details: full name, phone, bank details,
+  // and freelancer status. Reuses the same Firestore writes the worker's own
+  // profile page uses - the security rules already allow either the owner or
+  // an admin to make these writes, so no separate backend path is needed.
+  const adminUpdateWorker = useCallback(async (emp, { fullName, phone, bankNumber, branchNumber, accountNumber, isFreelancer }) => {
+    const username = resolveUsername(emp);
+    if (!username) throw new Error("לא נמצא שם משתמש עבור עובד/ת זה (ייתכן שטרם השלים/ה את ההרשמה)");
+    const updated = await updateUserProfile(username, {
+      fullName,
+      phone,
+      bankDetails: { bankNumber, branchNumber, accountNumber },
+    });
+    await setFreelancerStatus(username, isFreelancer);
+    updateEmployee(emp.id, { name: updated.fullName });
+    return updated;
+  }, [resolveUsername]);
 
   const updateEmployee = useCallback((id, patch) => {
     setData((d) => ({ ...d, employees: d.employees.map((e) => (e.id === id ? { ...e, ...patch } : e)) }));
@@ -701,7 +1038,7 @@ function MainApp({ session, onLogout, onUpdateSession }) {
     setData((d) => ({ ...d, events: d.events.map((e) => (e.id === id ? { ...e, ...patch } : e)) }));
   }, []);
 
-  const addRecord = useCallback(async (eventId, employeeId, autoCheckIn) => {
+  const addRecord = useCallback(async (eventId, employeeId, autoCheckIn, status) => {
     // Snapshot the employee's CURRENT default rate onto the new record right
     // now, so a later change to their default rate never retroactively
     // changes pay for this event. Admin already has the live rates map;
@@ -715,7 +1052,7 @@ function MainApp({ session, onLogout, onUpdateSession }) {
       ...d,
       events: d.events.map((e) =>
         e.id === eventId
-          ? { ...e, records: [...e.records, { id: uid(), employeeId, checkIn: autoCheckIn ? nowTimeStr() : null, checkOut: null, manualHours: null, payMode: "hourly", globalAmount: null, hourlyRate }] }
+          ? { ...e, records: [...e.records, { id: uid(), employeeId, status: status || "approved", checkIn: autoCheckIn ? nowTimeStr() : null, checkOut: null, manualHours: null, payMode: "hourly", globalAmount: null, hourlyRate }] }
           : e
       ),
     }));
@@ -740,12 +1077,9 @@ function MainApp({ session, onLogout, onUpdateSession }) {
   const activeEvent = data.events.find((e) => e.id === activeEventId) || null;
 
   return (
-    <div dir="rtl" style={{ fontFamily: BODY_FONT, background: COLORS.paper, minHeight: "100vh", width: "100%", color: COLORS.text }}>
+    <div dir={dir} style={{ fontFamily: BODY_FONT, background: COLORS.paper, minHeight: "100vh", width: "100%", color: COLORS.text }}>
       <style>{`
-        ${FONT_IMPORT}
-        * { box-sizing: border-box; }
-        .mono { font-family: 'JetBrains Mono', 'Courier New', monospace; }
-        .title-font { font-family: ${TITLE_FONT}; }
+        ${BASE_CSS}
         .punch-card { position: relative; }
         .punch-card::before {
           content: '';
@@ -757,9 +1091,6 @@ function MainApp({ session, onLogout, onUpdateSession }) {
           box-shadow: 24px 0 0 ${COLORS.paper};
           border: 2px dashed ${COLORS.border};
         }
-        input, select { font-family: inherit; }
-        ::selection { background: ${COLORS.brass}55; }
-
         .tabs-inner { overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; }
         .tabs-inner::-webkit-scrollbar { display: none; }
 
@@ -788,32 +1119,58 @@ function MainApp({ session, onLogout, onUpdateSession }) {
               <img src={logoImg} alt="BarisTime" style={{ width: "100%", height: "100%", objectFit: "cover" }} />
             </div>
             <div>
-              <div className="title-font" style={{ fontSize: 20, letterSpacing: 0.3 }}>BarisTime</div>
-              <div style={{ fontSize: 12, color: "#C9C2AF" }}>מעקב שעות עבודה לאירועים</div>
+              <div style={{ fontFamily: BRAND_FONT, fontWeight: 400, fontSize: 22, letterSpacing: 0.8, textTransform: "uppercase" }}>BarisTime</div>
+              <div style={{ fontSize: 12, color: "#C9C2AF" }}>{t("appTagline")}</div>
             </div>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13 }}>
               {isAdmin && <ShieldCheck size={15} color={COLORS.brass} />}
               <span>{session.fullName}</span>
-              {isAdmin && <span className="mono" style={{ fontSize: 10.5, color: "#C9A227" }}>מנהל</span>}
+              {isAdmin && <span className="mono" style={{ fontSize: 10.5, color: "#C9A227" }}>{t("admin")}</span>}
             </div>
+            <div style={{ width: 1, height: 22, background: "#4A473E" }} />
+            <LanguageToggle style={{ borderColor: "#4A473E", padding: "5px 8px" }} />
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              {!isAdmin && notifPermission !== "unsupported" && (
+              <button
+                onClick={notifPermission === "default" ? requestNotifPermission : undefined}
+                title={
+                  notifPermission === "granted"
+                    ? t("notificationsOn")
+                    : notifPermission === "denied"
+                    ? t("notificationsBlocked")
+                    : t("notificationsEnable")
+                }
+                style={{
+                  background: "none", border: `1px solid #4A473E`, borderRadius: 6, padding: "5px 8px",
+                  cursor: notifPermission === "default" ? "pointer" : "default",
+                  color: notifPermission === "granted" ? COLORS.brass : COLORS.paper,
+                  opacity: notifPermission === "denied" ? 0.5 : 1,
+                  display: "flex", alignItems: "center",
+                }}
+              >
+                {notifPermission === "granted" ? <BellRing size={14} /> : notifPermission === "denied" ? <BellOff size={14} /> : <Bell size={14} />}
+              </button>
+            )}
             <button
               onClick={() => setShowProfile((v) => !v)}
-              title="האזור האישי"
+              title={t("personalArea")}
               style={{ background: showProfile ? COLORS.brass : "none", border: `1px solid #4A473E`, borderRadius: 6, padding: "5px 8px", cursor: "pointer", color: COLORS.paper, display: "flex", alignItems: "center" }}
             >
               <UserCircle size={14} />
             </button>
             <button
               onClick={onLogout}
-              title="התנתקות"
+              title={t("logout")}
               style={{ background: "none", border: `1px solid #4A473E`, borderRadius: 6, padding: "5px 8px", cursor: "pointer", color: COLORS.paper, display: "flex", alignItems: "center" }}
             >
               <LogOut size={14} />
             </button>
+            </div>
+            <div style={{ width: 1, height: 22, background: "#4A473E" }} />
             <div className="mono" style={{ fontSize: 11, color: saveState === "saving" ? "#C9A227" : "#8FA98F" }}>
-              {saveState === "saving" ? "שומר…" : loaded ? "נשמר" : ""}
+              {saveState === "saving" ? t("savingStatus") : loaded ? t("savedStatus") : ""}
             </div>
           </div>
         </div>
@@ -824,23 +1181,23 @@ function MainApp({ session, onLogout, onUpdateSession }) {
         <div style={{ background: COLORS.paperDeep, borderBottom: `1px solid ${COLORS.border}` }}>
           <div className="tabs-inner" style={{ maxWidth: 880, margin: "0 auto", display: "flex" }}>
             {[
-              { id: "events", label: "אירועים", icon: CalendarDays },
-              { id: "employees", label: "עובדים", icon: Users },
-              { id: "summary", label: "סיכום חודשי", icon: FileBarChart },
-            ].map((t) => (
+              { id: "events", label: t("tabEvents"), icon: CalendarDays },
+              { id: "employees", label: t("tabWorkers"), icon: Users },
+              { id: "summary", label: t("tabSummary"), icon: FileBarChart },
+            ].map((item) => (
               <button
-                key={t.id}
-                onClick={() => setTab(t.id)}
+                key={item.id}
+                onClick={() => setTab(item.id)}
                 style={{
                   display: "flex", alignItems: "center", gap: 6,
                   padding: "12px 18px", background: "none", border: "none", cursor: "pointer",
-                  borderBottom: tab === t.id ? `3px solid ${COLORS.brass}` : "3px solid transparent",
-                  color: tab === t.id ? COLORS.text : COLORS.muted,
-                  fontWeight: tab === t.id ? 700 : 600, fontSize: 14,
+                  borderBottom: tab === item.id ? `3px solid ${COLORS.brass}` : "3px solid transparent",
+                  color: tab === item.id ? COLORS.text : COLORS.muted,
+                  fontWeight: tab === item.id ? 700 : 600, fontSize: 14,
                 }}
               >
-                <t.icon size={16} />
-                {t.label}
+                <item.icon size={16} />
+                {item.label}
               </button>
             ))}
           </div>
@@ -848,11 +1205,14 @@ function MainApp({ session, onLogout, onUpdateSession }) {
       )}
 
       <div style={{ maxWidth: 880, margin: "0 auto", padding: "24px 20px 60px" }}>
-        {showProfile ? (
+        {!loaded ? (
+          <SkeletonPane />
+        ) : showProfile ? (
           <ProfilePage
             session={session}
             onUpdateSession={onUpdateSession}
             onBack={() => setShowProfile(false)}
+            onFreelancerChanged={setMyFreelancer}
             onNameChanged={(newName) => {
               if (session.employeeId) updateEmployee(session.employeeId, { name: newName });
             }}
@@ -862,14 +1222,14 @@ function MainApp({ session, onLogout, onUpdateSession }) {
             {tab === "employees" && (
               <EmployeesTab
                 employees={data.employees}
-                events={data.events}
-                onAdd={addEmployee}
                 onRemove={removeEmployee}
-                onUpdate={updateEmployee}
+                onEditWorker={adminUpdateWorker}
                 isAdmin={isAdmin}
                 rates={rates}
                 onSetRate={updateRate}
                 payrollByEmployeeId={payrollByEmployeeId}
+                notesByEmployeeId={notesByEmployeeId}
+                onSetNote={updateNote}
               />
             )}
             {tab === "events" && (
@@ -887,12 +1247,37 @@ function MainApp({ session, onLogout, onUpdateSession }) {
                 isAdmin={isAdmin}
                 session={session}
                 rates={rates}
+                isFreelancer={myFreelancer}
               />
             )}
             {tab === "summary" && <SummaryTab events={data.events} employees={data.employees} isAdmin={isAdmin} session={session} rates={rates} payrollByEmployeeId={payrollByEmployeeId} />}
           </>
         )}
       </div>
+
+      {toast && <NewEventToast text={toast} onClose={() => setToast(null)} />}
+    </div>
+  );
+}
+
+// A small bottom-of-screen banner for regular users when a new event shows
+// up in the live data - shown regardless of Notification permission (unlike
+// the OS-level notification, which needs it granted).
+function NewEventToast({ text, onClose }) {
+  return (
+    <div
+      style={{
+        position: "fixed", bottom: 18, left: "50%", transform: "translateX(-50%)", zIndex: 200,
+        maxWidth: "92vw", display: "flex", alignItems: "center", gap: 10,
+        background: COLORS.ink, color: COLORS.paper, borderRadius: 10,
+        padding: "12px 14px", boxShadow: "0 8px 24px rgba(0,0,0,0.25)",
+      }}
+    >
+      <BellRing size={16} color={COLORS.brass} style={{ flexShrink: 0 }} />
+      <span style={{ fontSize: 13.5, fontWeight: 600 }}>{text}</span>
+      <button onClick={onClose} style={{ background: "none", border: "none", color: COLORS.paper, cursor: "pointer", opacity: 0.7, flexShrink: 0, display: "flex" }}>
+        <X size={15} />
+      </button>
     </div>
   );
 }
@@ -900,12 +1285,14 @@ function MainApp({ session, onLogout, onUpdateSession }) {
 // Personal page: reachable via the header icon once logged in. Lets the
 // user change their own password (must re-enter the current one), edit
 // their display name + bank details, and upload their signed 101 form.
-function ProfilePage({ session, onUpdateSession, onBack, onNameChanged }) {
+function ProfilePage({ session, onUpdateSession, onBack, onNameChanged, onFreelancerChanged }) {
+  const { t } = useLang();
   const [fullName, setFullName] = useState(session.fullName || "");
   const [phone, setPhone] = useState("");
   const [bankNumber, setBankNumber] = useState("");
   const [branchNumber, setBranchNumber] = useState("");
   const [accountNumber, setAccountNumber] = useState("");
+  const [isFreelancer, setIsFreelancer] = useState(false);
   const [loadingPayroll, setLoadingPayroll] = useState(true);
   const [profileError, setProfileError] = useState("");
   const [profileSaved, setProfileSaved] = useState(false);
@@ -937,6 +1324,7 @@ function ProfilePage({ session, onUpdateSession, onBack, onNameChanged }) {
         setBankNumber(p.bankNumber || "");
         setBranchNumber(p.branchNumber || "");
         setAccountNumber(p.accountNumber || "");
+        setIsFreelancer(!!p.isFreelancer);
         setForm101Url(p.form101Url || "");
         setForm101FileName(p.form101FileName || "");
       })
@@ -955,6 +1343,8 @@ function ProfilePage({ session, onUpdateSession, onBack, onNameChanged }) {
         phone,
         bankDetails: { bankNumber, branchNumber, accountNumber },
       });
+      await setFreelancerStatus(session.username, isFreelancer);
+      onFreelancerChanged && onFreelancerChanged(isFreelancer);
       onUpdateSession(updated);
       onNameChanged(updated.fullName);
       setProfileSaved(true);
@@ -1011,61 +1401,65 @@ function ProfilePage({ session, onUpdateSession, onBack, onNameChanged }) {
         onClick={onBack}
         style={{ display: "flex", alignItems: "center", gap: 6, background: "none", border: "none", color: COLORS.muted, fontSize: 13, cursor: "pointer", marginBottom: 16, padding: 0 }}
       >
-        <ArrowRight size={15} /> חזרה
+        <ArrowRight size={15} /> {t("back")}
       </button>
 
-      <div className="title-font" style={{ fontSize: 20, marginBottom: 16 }}>האזור האישי</div>
+      <div className="title-font" style={{ fontSize: 20, marginBottom: 16 }}>{t("personalArea")}</div>
 
       <Card style={{ marginBottom: 20 }}>
-        <div className="title-font" style={{ fontSize: 16, marginBottom: 12 }}>פרטים אישיים ופרטי בנק</div>
+        <div className="title-font" style={{ fontSize: 16, marginBottom: 12 }}>{t("personalDetailsAndBank")}</div>
         <ErrorMsg text={profileError} />
-        {profileSaved && <div style={{ color: COLORS.green, fontSize: 12.5, marginBottom: 10 }}>הפרטים נשמרו בהצלחה</div>}
+        {profileSaved && <div style={{ color: COLORS.green, fontSize: 12.5, marginBottom: 10 }}>{t("detailsSaved")}</div>}
         {loadingPayroll ? (
-          <div className="mono" style={{ fontSize: 12.5, color: COLORS.muted, marginBottom: 10 }}>טוען פרטים…</div>
+          <div className="mono" style={{ fontSize: 12.5, color: COLORS.muted, marginBottom: 10 }}>{t("loadingDetails")}</div>
         ) : null}
-        <FieldInput placeholder="שם מלא" value={fullName} onChange={(e) => setFullName(e.target.value)} />
+        <FieldInput placeholder={t("fullName")} value={fullName} onChange={(e) => setFullName(e.target.value)} />
         <FieldInput
-          placeholder="מספר טלפון (לדוגמה 0501234567)"
+          placeholder={t("phonePlaceholder")}
           value={phone}
           onChange={(e) => setPhone(e.target.value)}
           inputMode="tel"
         />
         <FieldInput
-          placeholder="מספר בנק (1-2 ספרות)"
+          placeholder={t("bankNumberPlaceholder")}
           value={bankNumber}
           onChange={(e) => setBankNumber(e.target.value)}
           inputMode="numeric"
           maxLength={2}
         />
         <FieldInput
-          placeholder="מספר סניף"
+          placeholder={t("branchNumberPlaceholder")}
           value={branchNumber}
           onChange={(e) => setBranchNumber(e.target.value)}
           inputMode="numeric"
         />
         <FieldInput
-          placeholder="מספר חשבון"
+          placeholder={t("accountNumberPlaceholder")}
           value={accountNumber}
           onChange={(e) => setAccountNumber(e.target.value)}
           inputMode="numeric"
         />
+        <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, color: COLORS.text, marginBottom: 12, cursor: "pointer", userSelect: "none" }}>
+          <input type="checkbox" checked={isFreelancer} onChange={(e) => setIsFreelancer(e.target.checked)} style={{ cursor: "pointer" }} />
+          {t("imFreelancer")}
+        </label>
         <Btn variant="brass" onClick={saveProfile}>
-          {profileBusy ? "שומר/ת…" : "שמירת פרטים"}
+          {profileBusy ? t("saving") : t("saveDetails")}
         </Btn>
       </Card>
 
       <Card style={{ marginBottom: 20 }}>
-        <div className="title-font" style={{ fontSize: 16, marginBottom: 12 }}>טופס 101</div>
+        <div className="title-font" style={{ fontSize: 16, marginBottom: 12 }}>{t("form101")}</div>
         <ErrorMsg text={form101Error} />
-        {form101Saved && <div style={{ color: COLORS.green, fontSize: 12.5, marginBottom: 10 }}>הטופס הועלה בהצלחה</div>}
+        {form101Saved && <div style={{ color: COLORS.green, fontSize: 12.5, marginBottom: 10 }}>{t("form101Uploaded")}</div>}
         <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10, fontSize: 13 }}>
           <FileText size={16} color={form101Url ? COLORS.green : COLORS.muted} />
           {form101Url ? (
             <a href={form101Url} target="_blank" rel="noopener noreferrer" style={{ color: COLORS.brassDark, fontWeight: 700, textDecoration: "underline" }}>
-              {form101FileName || "צפייה בטופס שהועלה"}
+              {form101FileName || t("viewUploadedForm")}
             </a>
           ) : (
-            <span style={{ color: COLORS.muted }}>טרם הועלה טופס 101</span>
+            <span style={{ color: COLORS.muted }}>{t("form101NotUploaded")}</span>
           )}
         </div>
         <input
@@ -1075,28 +1469,47 @@ function ProfilePage({ session, onUpdateSession, onBack, onNameChanged }) {
           style={{ marginBottom: 10, fontSize: 13, width: "100%" }}
         />
         <Btn variant="brass" onClick={uploadForm101}>
-          {form101Busy ? "מעלה…" : <><Upload size={14} /> העלאת קובץ</>}
+          {form101Busy ? t("uploading") : <><Upload size={14} /> {t("uploadFile")}</>}
         </Btn>
       </Card>
 
       <Card>
-        <div className="title-font" style={{ fontSize: 16, marginBottom: 12 }}>שינוי סיסמה</div>
+        <div className="title-font" style={{ fontSize: 16, marginBottom: 12 }}>{t("changePassword")}</div>
         <ErrorMsg text={pwError} />
-        {pwSaved && <div style={{ color: COLORS.green, fontSize: 12.5, marginBottom: 10 }}>הסיסמה עודכנה בהצלחה</div>}
-        <FieldInput placeholder="סיסמה נוכחית" type="password" value={oldPassword} onChange={(e) => setOldPassword(e.target.value)} />
-        <FieldInput placeholder="סיסמה חדשה" type="password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} />
-        <FieldInput placeholder="אימות סיסמה חדשה" type="password" value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} onKeyDown={(e) => e.key === "Enter" && savePassword()} />
+        {pwSaved && <div style={{ color: COLORS.green, fontSize: 12.5, marginBottom: 10 }}>{t("passwordUpdated")}</div>}
+        <FieldInput placeholder={t("currentPassword")} type="password" value={oldPassword} onChange={(e) => setOldPassword(e.target.value)} />
+        <FieldInput placeholder={t("newPassword")} type="password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} />
+        <FieldInput placeholder={t("confirmNewPassword")} type="password" value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} onKeyDown={(e) => e.key === "Enter" && savePassword()} />
         <Btn variant="brass" onClick={savePassword}>
-          {pwBusy ? "מעדכן/ת…" : "עדכון סיסמה"}
+          {pwBusy ? t("updating") : t("updatePassword")}
         </Btn>
       </Card>
     </div>
   );
 }
 
+// A pulsing placeholder shown in the main content area while the first
+// Firestore snapshot is still loading, so switching tabs never flashes an
+// empty/no-data state before the real data arrives.
+function SkeletonPane() {
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+      <div className="skeleton" style={{ height: 64, borderRadius: 10 }} />
+      <div className="skeleton" style={{ height: 64, borderRadius: 10 }} />
+      <div className="skeleton" style={{ height: 64, borderRadius: 10 }} />
+    </div>
+  );
+}
+
 function Card({ children, style }) {
   return (
-    <div style={{ background: "#fff", border: `1px solid ${COLORS.border}`, borderRadius: 10, padding: 18, ...style }}>
+    <div
+      style={{
+        background: "#fff", border: `1px solid ${COLORS.border}`, borderRadius: 10, padding: 22,
+        boxShadow: "0 1px 3px rgba(58,42,28,0.08), 0 1px 2px rgba(58,42,28,0.05)",
+        ...style,
+      }}
+    >
       {children}
     </div>
   );
@@ -1116,18 +1529,19 @@ function Btn({ children, onClick, variant = "primary", small, style }) {
     green: { background: COLORS.green, color: "#fff" },
   };
   return (
-    <button onClick={onClick} style={{ ...base, ...variants[variant], ...style }}>
+    <button onClick={onClick} className={`biz-btn biz-btn-${variant}`} style={{ ...base, ...variants[variant], ...style }}>
       {children}
     </button>
   );
 }
 
-function EmployeesTab({ employees, events, onAdd, onRemove, onUpdate, isAdmin, rates, onSetRate, payrollByEmployeeId }) {
-  const [name, setName] = useState("");
-  const [rate, setRate] = useState("");
+function EmployeesTab({ employees, onRemove, onEditWorker, isAdmin, rates, onSetRate, payrollByEmployeeId, notesByEmployeeId, onSetNote }) {
+  const { t } = useLang();
   const [search, setSearch] = useState("");
   const [sortDir, setSortDir] = useState("asc"); // asc | desc
   const [expandedId, setExpandedId] = useState(null);
+  const [confirmDeleteEmp, setConfirmDeleteEmp] = useState(null);
+  const [editingEmp, setEditingEmp] = useState(null);
 
   const visibleEmployees = useMemo(() => {
     let list = employees;
@@ -1189,51 +1603,19 @@ function EmployeesTab({ employees, events, onAdd, onRemove, onUpdate, isAdmin, r
   return (
     <div>
       {isAdmin && (
-        <Card style={{ marginBottom: 20 }}>
-          <div className="title-font" style={{ fontSize: 16, marginBottom: 12 }}>הוספת עובד</div>
-          <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
-            <input
-              placeholder="שם העובד"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              style={{ flex: 2, minWidth: 160, padding: "8px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7 }}
-            />
-            <input
-              placeholder="תעריף לשעה (לא חובה)"
-              type="number"
-              value={rate}
-              onChange={(e) => setRate(e.target.value)}
-              style={{ flex: 1, minWidth: 140, padding: "8px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7 }}
-            />
-            <Btn
-              variant="brass"
-              onClick={() => {
-                if (!name.trim()) return;
-                onAdd(name.trim(), rate ? Number(rate) : null);
-                setName("");
-                setRate("");
-              }}
-            >
-              <Plus size={15} /> הוסף
-            </Btn>
-          </div>
-        </Card>
-      )}
-
-      {isAdmin && (
         <Card style={{ marginBottom: 16 }}>
           <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
             <div style={{ position: "relative", flex: 2, minWidth: 180 }}>
               <Search size={14} color={COLORS.muted} style={{ position: "absolute", top: "50%", right: 10, transform: "translateY(-50%)" }} />
               <input
-                placeholder="חיפוש עובד לפי שם…"
+                placeholder={t("searchWorkerByName")}
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 style={{ width: "100%", padding: "8px 32px 8px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7, boxSizing: "border-box" }}
               />
             </div>
             <Btn variant="ghost" small onClick={() => setSortDir((d) => (d === "asc" ? "desc" : "asc"))}>
-              <ArrowUpDown size={13} /> מיון {sortDir === "asc" ? "א-ת" : "ת-א"}
+              <ArrowUpDown size={13} /> {t("sortLabel")} {sortDir === "asc" ? t("sortAsc") : t("sortDesc")}
             </Btn>
             <Btn variant="ghost" small onClick={exportCSV}>
               <Download size={13} /> CSV
@@ -1246,10 +1628,10 @@ function EmployeesTab({ employees, events, onAdd, onRemove, onUpdate, isAdmin, r
       )}
 
       {employees.length === 0 ? (
-        <EmptyState text="עדיין אין עובדים." />
+        <EmptyState text={t("noWorkersYet")} />
       ) : isAdmin ? (
         visibleEmployees.length === 0 ? (
-          <EmptyState text="לא נמצאו עובדים התואמים לחיפוש." />
+          <EmptyState text={t("noWorkersMatchSearch")} />
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             {visibleEmployees.map((emp) => (
@@ -1258,10 +1640,12 @@ function EmployeesTab({ employees, events, onAdd, onRemove, onUpdate, isAdmin, r
                 emp={emp}
                 rate={rates[emp.id] ?? null}
                 payroll={payrollByEmployeeId?.[emp.id]}
+                note={notesByEmployeeId?.[emp.id] || ""}
+                onSetNote={(note) => onSetNote(emp.id, note)}
                 expanded={expandedId === emp.id}
                 onToggleExpand={() => setExpandedId((cur) => (cur === emp.id ? null : emp.id))}
-                onRemove={() => onRemove(emp.id)}
-                onUpdate={(patch) => onUpdate(emp.id, patch)}
+                onRemove={() => setConfirmDeleteEmp(emp)}
+                onEdit={() => setEditingEmp(emp)}
                 onSetRate={(r) => onSetRate(emp.id, r)}
               />
             ))}
@@ -1274,41 +1658,195 @@ function EmployeesTab({ employees, events, onAdd, onRemove, onUpdate, isAdmin, r
           ))}
         </div>
       )}
+
+      {confirmDeleteEmp && (
+        <ConfirmDeleteWorkerDialog
+          employee={confirmDeleteEmp}
+          onCancel={() => setConfirmDeleteEmp(null)}
+          onConfirm={() => {
+            onRemove(confirmDeleteEmp);
+            setConfirmDeleteEmp(null);
+          }}
+        />
+      )}
+
+      {editingEmp && (
+        <EditWorkerDialog
+          employee={editingEmp}
+          payroll={payrollByEmployeeId?.[editingEmp.id]}
+          onCancel={() => setEditingEmp(null)}
+          onSave={onEditWorker}
+        />
+      )}
     </div>
   );
 }
 
-function EmployeeRow({ emp, rate, payroll, expanded, onToggleExpand, onRemove, onUpdate, onSetRate }) {
+// A blocking, explicit confirmation before an irreversible cascading delete:
+// removing a worker wipes their login, bank details, uploaded 101 form, and
+// their entire hours/pay history from every past event. This is not the same
+// as "remove from this one event" (which stays instant, no confirmation).
+function ConfirmDeleteWorkerDialog({ employee, onCancel, onConfirm }) {
+  const { t } = useLang();
+  return (
+    <div
+      style={{ position: "fixed", inset: 0, background: "rgba(35,33,29,0.55)", display: "flex", alignItems: "center", justifyContent: "center", padding: 20, zIndex: 100 }}
+      onClick={onCancel}
+    >
+      <div style={{ maxWidth: 420, width: "100%" }} onClick={(e) => e.stopPropagation()}>
+        <Card>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10 }}>
+            <AlertTriangle size={20} color={COLORS.rust} />
+            <div className="title-font" style={{ fontSize: 17 }}>{t("deleteWorkerTitle", { name: employee.name })}</div>
+          </div>
+          <div style={{ fontSize: 13.5, lineHeight: 1.6, color: COLORS.text, marginBottom: 18 }}>
+            {t("confirmDeleteText", { name: employee.name })} <b>{t("irreversibleWarning")}</b>
+          </div>
+          <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+            <Btn variant="ghost" onClick={onCancel}>{t("cancel")}</Btn>
+            <Btn variant="danger" style={{ background: COLORS.rust, color: "#fff" }} onClick={onConfirm}>
+              <Trash2 size={14} /> {t("yesDeletePermanently")}
+            </Btn>
+          </div>
+        </Card>
+      </div>
+    </div>
+  );
+}
+
+// Admin-only dialog for editing another worker's full name, phone, bank
+// details, and freelancer status - the same fields the worker can edit for
+// themselves on their own personal page.
+function EditWorkerDialog({ employee, payroll, onCancel, onSave }) {
+  const { t } = useLang();
+  const [fullName, setFullName] = useState(employee.name || "");
+  const [phone, setPhone] = useState(payroll?.phone || "");
+  const [bankNumber, setBankNumber] = useState(payroll?.bankNumber || "");
+  const [branchNumber, setBranchNumber] = useState(payroll?.branchNumber || "");
+  const [accountNumber, setAccountNumber] = useState(payroll?.accountNumber || "");
+  const [isFreelancer, setIsFreelancer] = useState(!!payroll?.isFreelancer);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const submit = async () => {
+    setError("");
+    setBusy(true);
+    try {
+      await onSave(employee, { fullName, phone, bankNumber, branchNumber, accountNumber, isFreelancer });
+      onCancel();
+    } catch (e) {
+      setError(e.message || "שגיאה בשמירת הפרטים");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div
+      style={{ position: "fixed", inset: 0, background: "rgba(35,33,29,0.55)", display: "flex", alignItems: "center", justifyContent: "center", padding: 20, zIndex: 100 }}
+      onClick={onCancel}
+    >
+      <div style={{ maxWidth: 420, width: "100%" }} onClick={(e) => e.stopPropagation()}>
+        <Card>
+          <div className="title-font" style={{ fontSize: 17, marginBottom: 12 }}>{t("editWorkerTitleFor", { name: employee.name })}</div>
+          <ErrorMsg text={error} />
+          <FieldInput placeholder={t("fullName")} value={fullName} onChange={(e) => setFullName(e.target.value)} />
+          <FieldInput
+            placeholder={t("phonePlaceholder")}
+            value={phone}
+            onChange={(e) => setPhone(e.target.value)}
+            inputMode="tel"
+          />
+          <FieldInput
+            placeholder={t("bankNumberPlaceholder")}
+            value={bankNumber}
+            onChange={(e) => setBankNumber(e.target.value)}
+            inputMode="numeric"
+            maxLength={2}
+          />
+          <FieldInput
+            placeholder={t("branchNumberPlaceholder")}
+            value={branchNumber}
+            onChange={(e) => setBranchNumber(e.target.value)}
+            inputMode="numeric"
+          />
+          <FieldInput
+            placeholder={t("accountNumberPlaceholder")}
+            value={accountNumber}
+            onChange={(e) => setAccountNumber(e.target.value)}
+            inputMode="numeric"
+          />
+          <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, color: COLORS.text, marginBottom: 16, cursor: "pointer", userSelect: "none" }}>
+            <input type="checkbox" checked={isFreelancer} onChange={(e) => setIsFreelancer(e.target.checked)} style={{ cursor: "pointer" }} />
+            {t("workerAsFreelancer")}
+          </label>
+          <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+            <Btn variant="ghost" onClick={onCancel}>{t("cancel")}</Btn>
+            <Btn variant="brass" onClick={submit}>
+              {busy ? t("saving") : t("saveChanges")}
+            </Btn>
+          </div>
+        </Card>
+      </div>
+    </div>
+  );
+}
+
+function EmployeeRow({ emp, rate, payroll, note, onSetNote, expanded, onToggleExpand, onRemove, onEdit, onSetRate }) {
   const [editing, setEditing] = useState(false);
-  const [name, setName] = useState(emp.name);
   const [rateInput, setRateInput] = useState(rate ?? "");
+  const [editingNote, setEditingNote] = useState(false);
+  const [noteInput, setNoteInput] = useState(note || "");
+
+  useEffect(() => {
+    setNoteInput(note || "");
+  }, [note]);
+
+  const saveNote = () => {
+    onSetNote(noteInput);
+    setEditingNote(false);
+  };
 
   return (
     <Card style={{ padding: "12px 16px" }}>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-        {editing ? (
-          <div style={{ display: "flex", gap: 8, flex: 1 }}>
-            <input value={name} onChange={(e) => setName(e.target.value)} style={{ flex: 1, padding: "6px 8px", border: `1px solid ${COLORS.border}`, borderRadius: 6 }} />
-            <input type="number" value={rateInput} onChange={(e) => setRateInput(e.target.value)} placeholder="תעריף" style={{ width: 100, padding: "6px 8px", border: `1px solid ${COLORS.border}`, borderRadius: 6 }} />
+        <div className={editing ? "" : "hoverable"} style={{ cursor: editing ? "default" : "pointer", flex: 1, borderRadius: 6 }} onClick={editing ? undefined : onToggleExpand}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700 }} className="title-font">
+            {!editing && (expanded ? <ChevronUp size={14} color={COLORS.muted} /> : <ChevronDown size={14} color={COLORS.muted} />)}
+            {emp.name}
+            {payroll?.isFreelancer && (
+              <span className="mono" style={{ fontSize: 10, fontWeight: 700, color: COLORS.brassDark, background: COLORS.paperDeep, border: `1px solid ${COLORS.border}`, borderRadius: 20, padding: "1px 8px" }}>
+                עצמאי
+              </span>
+            )}
+            {note && (
+              <span title="יש הערת מנהל על עובד/ת זה" style={{ display: "flex", alignItems: "center" }}>
+                <Pencil size={11} color={COLORS.warnBorder} />
+              </span>
+            )}
           </div>
-        ) : (
-          <div style={{ cursor: "pointer", flex: 1 }} onClick={onToggleExpand}>
-            <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700 }}>
-              {expanded ? <ChevronUp size={14} color={COLORS.muted} /> : <ChevronDown size={14} color={COLORS.muted} />}
-              {emp.name}
+          {editing ? (
+            <div style={{ marginTop: 6 }} onClick={(e) => e.stopPropagation()}>
+              <input
+                type="number"
+                value={rateInput}
+                onChange={(e) => setRateInput(e.target.value)}
+                placeholder="תעריף לשעה"
+                style={{ width: 120, padding: "6px 8px", border: `1px solid ${COLORS.border}`, borderRadius: 6 }}
+              />
             </div>
+          ) : (
             <div style={{ fontSize: 12.5, color: COLORS.muted, marginRight: 20 }} className="mono">
               {rate ? `₪${rate} לשעה` : "ללא תעריף"}
             </div>
-          </div>
-        )}
+          )}
+        </div>
         <div style={{ display: "flex", gap: 6 }}>
           {editing ? (
             <Btn
               small
               variant="green"
               onClick={() => {
-                onUpdate({ name });
                 onSetRate(rateInput ? Number(rateInput) : null);
                 setEditing(false);
               }}
@@ -1316,11 +1854,14 @@ function EmployeeRow({ emp, rate, payroll, expanded, onToggleExpand, onRemove, o
               <Check size={13} />
             </Btn>
           ) : (
-            <Btn small variant="ghost" onClick={() => setEditing(true)}>
+            <Btn small variant="ghost" onClick={() => setEditing(true)} title="עריכת תעריף">
               <Pencil size={13} />
             </Btn>
           )}
-          <Btn small variant="danger" onClick={onRemove}>
+          <Btn small variant="ghost" onClick={onEdit} title="עריכת פרטי עובד/ת">
+            <Users size={13} />
+          </Btn>
+          <Btn small variant="danger" onClick={onRemove} title="הסרת עובד מהרשימה">
             <Trash2 size={13} />
           </Btn>
         </div>
@@ -1346,6 +1887,40 @@ function EmployeeRow({ emp, rate, payroll, expanded, onToggleExpand, onRemove, o
             )}
           </div>
           {!payroll && <div style={{ color: COLORS.muted, marginTop: 8 }}>העובד/ת טרם השלימ/ה פרטים אישיים.</div>}
+
+          <div style={{ marginTop: 12, paddingTop: 12, borderTop: `1px dashed ${COLORS.border}` }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 6 }}>
+              <span style={{ fontSize: 12, color: COLORS.muted }}>הערת מנהל (פרטי)</span>
+              {!editingNote && (
+                <button
+                  onClick={() => setEditingNote(true)}
+                  style={{ display: "flex", alignItems: "center", gap: 4, background: "none", border: "none", color: COLORS.brassDark, fontSize: 12, cursor: "pointer", padding: 0 }}
+                >
+                  <Pencil size={12} /> {note ? "עריכה" : "הוספת הערה"}
+                </button>
+              )}
+            </div>
+            {editingNote ? (
+              <div>
+                <textarea
+                  value={noteInput}
+                  onChange={(e) => setNoteInput(e.target.value)}
+                  placeholder="הערה פרטית על העובד/ת — נראית למנהלים בלבד..."
+                  rows={3}
+                  autoFocus
+                  style={{ width: "100%", padding: "8px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7, marginBottom: 8, boxSizing: "border-box", fontFamily: "inherit", resize: "vertical" }}
+                />
+                <div style={{ display: "flex", gap: 6 }}>
+                  <Btn small variant="green" onClick={saveNote}><Check size={12} /> שמירה</Btn>
+                  <Btn small variant="ghost" onClick={() => { setNoteInput(note || ""); setEditingNote(false); }}><X size={12} /> ביטול</Btn>
+                </div>
+              </div>
+            ) : note ? (
+              <div style={{ fontWeight: 700, fontSize: 13.5, color: COLORS.text, whiteSpace: "pre-wrap" }}>{note}</div>
+            ) : (
+              <div style={{ fontSize: 12.5, color: COLORS.muted }}>אין הערות על עובד/ת זה.</div>
+            )}
+          </div>
         </div>
       )}
     </Card>
@@ -1360,13 +1935,14 @@ function EmptyState({ text }) {
   );
 }
 
-function EventsTab({ events, employees, activeEvent, setActiveEventId, onAddEvent, onRemoveEvent, onUpdateEvent, onAddRecord, onUpdateRecord, onRemoveRecord, isAdmin, session, rates }) {
+function EventsTab({ events, employees, activeEvent, setActiveEventId, onAddEvent, onRemoveEvent, onUpdateEvent, onAddRecord, onUpdateRecord, onRemoveRecord, isAdmin, session, rates, isFreelancer }) {
   const [name, setName] = useState("");
   const [date, setDate] = useState(todayISO());
-  const [addingEmp, setAddingEmp] = useState("");
   const [editingEvent, setEditingEvent] = useState(false);
   const [editName, setEditName] = useState("");
   const [editDetails, setEditDetails] = useState("");
+  const [onlyMine, setOnlyMine] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const myEmployee = employees.find((e) => e.id === session.employeeId) || null;
 
   useEffect(() => {
@@ -1385,9 +1961,22 @@ function EventsTab({ events, employees, activeEvent, setActiveEventId, onAddEven
     setEditingEvent(false);
   };
 
+  // Ordering the events pane: the current month AND any future months are
+  // shown by default (so upcoming/planned events are never hidden), with
+  // only genuinely PAST months tucked under a collapsed "event history"
+  // section - so the list doesn't grow unbounded as more events pile up.
+  const currentMonth = monthKey(todayISO());
+  const scopedEvents = onlyMine && session.employeeId
+    ? events.filter((ev) => ev.records.some((r) => r.employeeId === session.employeeId))
+    : events;
+  const sortByDateDesc = (list) => [...list].sort((a, b) => (b.date || "").localeCompare(a.date || ""));
+  const upcomingEvents = sortByDateDesc(scopedEvents.filter((ev) => monthKey(ev.date) >= currentMonth));
+  const historyEvents = sortByDateDesc(scopedEvents.filter((ev) => monthKey(ev.date) < currentMonth));
+
   return (
     <div>
       {!isAdmin && <TaxReminderBanner />}
+      {!isAdmin && isFreelancer && <FreelancerReminderBanner />}
       <div className="events-grid">
       <div>
         {isAdmin && (
@@ -1420,23 +2009,53 @@ function EventsTab({ events, employees, activeEvent, setActiveEventId, onAddEven
         )}
 
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          {events.map((ev) => (
-            <div
-              key={ev.id}
-              onClick={() => setActiveEventId(ev.id)}
-              style={{
-                cursor: "pointer", padding: "10px 12px", borderRadius: 8,
-                background: activeEvent?.id === ev.id ? COLORS.ink : "#fff",
-                color: activeEvent?.id === ev.id ? COLORS.paper : COLORS.text,
-                border: `1px solid ${activeEvent?.id === ev.id ? COLORS.ink : COLORS.border}`,
-              }}
-            >
-              <div style={{ fontWeight: 700, fontSize: 13.5 }}>{ev.name}</div>
-              <div className="mono" style={{ fontSize: 11.5, opacity: 0.75 }}>
-                {fmtDate(ev.date)} · {ev.records.length} עובדים
-              </div>
+          {!isAdmin && (
+            <label style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 12.5, color: COLORS.muted, cursor: "pointer", userSelect: "none" }}>
+              <input type="checkbox" checked={onlyMine} onChange={(e) => setOnlyMine(e.target.checked)} style={{ cursor: "pointer" }} />
+              הצג רק אירועים שהצטרפתי אליהם
+            </label>
+          )}
+
+          <div style={{ fontWeight: 700, fontSize: 11.5, color: COLORS.muted, marginTop: 4 }}>
+            אירועים קרובים
+          </div>
+          {upcomingEvents.length === 0 ? (
+            <div style={{ fontSize: 12.5, color: COLORS.muted, padding: "4px 2px" }}>
+              אין אירועים קרובים{onlyMine ? " שהצטרפת אליהם" : ""}.
             </div>
-          ))}
+          ) : (
+            groupByMonth(upcomingEvents).map(([mKey, evs]) => (
+              <div key={mKey}>
+                <div className="mono" style={{ fontSize: 10.5, color: COLORS.muted, margin: "8px 2px 4px" }}>
+                  {monthLabel(mKey)}
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  {evs.map((ev) => (
+                    <EventListItem key={ev.id} ev={ev} active={activeEvent?.id === ev.id} isAdmin={isAdmin} onClick={() => setActiveEventId(ev.id)} />
+                  ))}
+                </div>
+              </div>
+            ))
+          )}
+
+          {historyEvents.length > 0 && (
+            <div style={{ marginTop: 10 }}>
+              <button
+                onClick={() => setHistoryOpen((o) => !o)}
+                style={{ display: "flex", alignItems: "center", gap: 6, width: "100%", background: "none", border: "none", padding: "6px 2px", cursor: "pointer", color: COLORS.text, fontWeight: 700, fontSize: 12.5 }}
+              >
+                {historyOpen ? <ChevronUp size={14} color={COLORS.muted} /> : <ChevronDown size={14} color={COLORS.muted} />}
+                היסטוריית אירועים ({historyEvents.length})
+              </button>
+              {historyOpen && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 6 }}>
+                  {historyEvents.map((ev) => (
+                    <EventListItem key={ev.id} ev={ev} active={activeEvent?.id === ev.id} isAdmin={isAdmin} onClick={() => setActiveEventId(ev.id)} />
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
@@ -1496,34 +2115,26 @@ function EventsTab({ events, employees, activeEvent, setActiveEventId, onAddEven
 
             {isAdmin && (
               <>
-                <div style={{ display: "flex", gap: 8, marginBottom: 16 }}>
-                  <select
-                    value={addingEmp}
-                    onChange={(e) => setAddingEmp(e.target.value)}
-                    style={{ flex: 1, padding: "8px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7 }}
-                  >
-                    <option value="">הוסף עובד לאירוע…</option>
-                    {employees.map((e) => (
-                      <option key={e.id} value={e.id}>{e.name}</option>
-                    ))}
-                  </select>
-                  <Btn
-                    variant="green"
-                    onClick={() => {
-                      if (!addingEmp) return;
-                      onAddRecord(activeEvent.id, addingEmp);
-                      setAddingEmp("");
-                    }}
-                  >
-                    <Plus size={15} />
-                  </Btn>
+                <PendingJoinRequests
+                  records={activeEvent.records.filter((r) => r.status === "pending")}
+                  employees={employees}
+                  onApprove={(recId) => onUpdateRecord(activeEvent.id, recId, { status: "approved" })}
+                  onReject={(recId) => onRemoveRecord(activeEvent.id, recId)}
+                />
+
+                <div style={{ marginBottom: 16 }}>
+                  <EmployeeSearchAdd
+                    employees={employees}
+                    existingIds={activeEvent.records.map((r) => r.employeeId)}
+                    onAdd={(employeeId) => onAddRecord(activeEvent.id, employeeId, false, "approved")}
+                  />
                 </div>
 
-                {activeEvent.records.length === 0 ? (
-                  <EmptyState text="אין עדיין עובדים באירוע זה." />
+                {activeEvent.records.filter((r) => r.status !== "pending").length === 0 ? (
+                  <EmptyState text="אין עדיין עובדים מאושרים באירוע זה." />
                 ) : (
                   <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                    {activeEvent.records.map((rec) => (
+                    {activeEvent.records.filter((r) => r.status !== "pending").map((rec) => (
                       <RecordRow
                         key={rec.id}
                         rec={rec}
@@ -1545,13 +2156,73 @@ function EventsTab({ events, employees, activeEvent, setActiveEventId, onAddEven
   );
 }
 
+// One row in the events list (used for both the current-month list and the
+// collapsible history list below it). Shows a small badge with the pending
+// join-request count so an admin notices without opening the event.
+function EventListItem({ ev, active, onClick, isAdmin }) {
+  const pendingCount = ev.records.filter((r) => r.status === "pending").length;
+  const approvedCount = ev.records.filter((r) => r.status !== "pending").length;
+  return (
+    <div
+      className="hoverable"
+      onClick={onClick}
+      style={{
+        cursor: "pointer", padding: "10px 12px", borderRadius: 8,
+        background: active ? COLORS.ink : "#fff",
+        color: active ? COLORS.paper : COLORS.text,
+        border: `1px solid ${active ? COLORS.ink : COLORS.border}`,
+      }}
+    >
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+        <div style={{ fontWeight: 700, fontSize: 13.5 }}>{ev.name}</div>
+        {isAdmin && pendingCount > 0 && (
+          <span className="mono" style={{ fontSize: 10, background: COLORS.brass, color: "#fff", borderRadius: 20, padding: "2px 7px", flexShrink: 0 }}>
+            {pendingCount} ממתינים
+          </span>
+        )}
+      </div>
+      <div className="mono" style={{ fontSize: 11.5, opacity: 0.75 }}>
+        {fmtDate(ev.date)} · {approvedCount} עובדים
+      </div>
+    </div>
+  );
+}
+
+// Admin-only panel shown on an event's detail pane: workers who clicked
+// "request to join" are held here, pending explicit approval, before they're
+// allowed to clock in/out or appear in the normal roster/summary.
+function PendingJoinRequests({ records, employees, onApprove, onReject }) {
+  if (!records.length) return null;
+  return (
+    <div style={{ background: COLORS.warnBg, border: `1px solid ${COLORS.warnBorder}`, borderRadius: 9, padding: "12px 14px", marginBottom: 16 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 13, marginBottom: 10, color: COLORS.warnBorder }}>
+        <Hourglass size={14} /> בקשות הצטרפות ממתינות לאישור ({records.length})
+      </div>
+      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        {records.map((rec) => {
+          const emp = employees.find((e) => e.id === rec.employeeId);
+          return (
+            <div key={rec.id} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", background: "#fff", border: `1px solid ${COLORS.border}`, borderRadius: 7, padding: "8px 12px" }}>
+              <span style={{ fontWeight: 700, fontSize: 13.5 }}>{emp?.name || "עובד"}</span>
+              <div style={{ display: "flex", gap: 6 }}>
+                <Btn small variant="green" onClick={() => onApprove(rec.id)}><Check size={13} /> אישור</Btn>
+                <Btn small variant="danger" onClick={() => onReject(rec.id)}><X size={13} /> דחייה</Btn>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 function TaxReminderBanner() {
   return (
     <div
       style={{
-        background: "#FBEFD4",
-        border: `1px solid ${COLORS.brass}`,
-        borderRight: `4px solid ${COLORS.brass}`,
+        background: COLORS.warnBg,
+        border: `1px solid ${COLORS.warnBorder}`,
+        borderRight: `4px solid ${COLORS.warnBorder}`,
         borderRadius: 8,
         padding: "12px 14px",
         marginBottom: 16,
@@ -1578,6 +2249,118 @@ function TaxReminderBanner() {
   );
 }
 
+// Shown only to freelancers (checked עצמאי at registration, or set later by an
+// admin) - a separate reminder from the 101 banner above, since freelancers
+// submit invoices/receipts instead of a 101 form.
+function FreelancerReminderBanner() {
+  return (
+    <div
+      style={{
+        background: "#E8F0E9",
+        border: `1px solid ${COLORS.green}`,
+        borderRight: `4px solid ${COLORS.green}`,
+        borderRadius: 8,
+        padding: "12px 14px",
+        marginBottom: 16,
+        fontSize: 13.5,
+        lineHeight: 1.6,
+        color: COLORS.text,
+      }}
+    >
+      <div style={{ fontWeight: 700, marginBottom: 4, color: COLORS.green }}>
+        תזכורת לעצמאים
+      </div>
+      <div>
+        נא לשלוח חשבונית/קבלה למייל <b>madgal.spirits@gmail.com</b>
+      </div>
+    </div>
+  );
+}
+
+// Searchable combobox for adding a worker to an event: a single text field
+// that both filters the list (as the admin types) and, once open, shows the
+// matching names to click - replacing the old plain <select> which had no
+// way to search a long roster. Workers already on the event are excluded.
+function EmployeeSearchAdd({ employees, existingIds, onAdd }) {
+  const [query, setQuery] = useState("");
+  const [open, setOpen] = useState(false);
+  const [highlight, setHighlight] = useState(0);
+  const containerRef = useRef(null);
+
+  useEffect(() => {
+    function handleClickOutside(e) {
+      if (containerRef.current && !containerRef.current.contains(e.target)) {
+        setOpen(false);
+      }
+    }
+    document.addEventListener("mousedown", handleClickOutside);
+    return () => document.removeEventListener("mousedown", handleClickOutside);
+  }, []);
+
+  const available = employees.filter((e) => !existingIds.includes(e.id));
+  const q = query.trim().toLowerCase();
+  const filtered = q ? available.filter((e) => e.name.toLowerCase().includes(q)) : available;
+
+  const pick = (employeeId) => {
+    onAdd(employeeId);
+    setQuery("");
+    setOpen(false);
+    setHighlight(0);
+  };
+
+  return (
+    <div ref={containerRef} style={{ position: "relative" }}>
+      <div style={{ position: "relative" }}>
+        <Search size={14} color={COLORS.muted} style={{ position: "absolute", top: "50%", right: 10, transform: "translateY(-50%)", pointerEvents: "none" }} />
+        <input
+          value={query}
+          onChange={(e) => { setQuery(e.target.value); setOpen(true); setHighlight(0); }}
+          onFocus={() => setOpen(true)}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowDown") { e.preventDefault(); setHighlight((h) => Math.min(h + 1, filtered.length - 1)); }
+            else if (e.key === "ArrowUp") { e.preventDefault(); setHighlight((h) => Math.max(h - 1, 0)); }
+            else if (e.key === "Enter") { e.preventDefault(); if (filtered[highlight]) pick(filtered[highlight].id); }
+            else if (e.key === "Escape") { setOpen(false); }
+          }}
+          placeholder="חיפוש עובד להוספה לאירוע…"
+          style={{ width: "100%", padding: "8px 32px 8px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7, boxSizing: "border-box" }}
+        />
+      </div>
+      {open && (
+        <div
+          style={{
+            position: "absolute", top: "100%", right: 0, left: 0, marginTop: 4, zIndex: 30,
+            background: "#fff", border: `1px solid ${COLORS.border}`, borderRadius: 8,
+            maxHeight: 220, overflowY: "auto", boxShadow: "0 6px 16px rgba(0,0,0,0.12)",
+          }}
+        >
+          {filtered.length === 0 ? (
+            <div style={{ padding: "10px 12px", fontSize: 13, color: COLORS.muted }}>
+              {available.length === 0 ? "כל העובדים כבר באירוע" : "לא נמצאו עובדים תואמים"}
+            </div>
+          ) : (
+            filtered.map((e, i) => (
+              <div
+                key={e.id}
+                onMouseDown={(ev) => ev.preventDefault()}
+                onMouseEnter={() => setHighlight(i)}
+                onClick={() => pick(e.id)}
+                style={{
+                  padding: "9px 12px", fontSize: 13.5, cursor: "pointer",
+                  background: highlight === i ? COLORS.paperDeep : "#fff",
+                  borderBottom: i < filtered.length - 1 ? `1px solid ${COLORS.border}` : "none",
+                }}
+              >
+                {e.name}
+              </div>
+            ))
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function QuickClock({ event, employee, onAddRecord, onUpdateRecord, onRemoveRecord }) {
   const myRecord = event.records.find((r) => r.employeeId === employee.id) || null;
 
@@ -1588,9 +2371,31 @@ function QuickClock({ event, employee, onAddRecord, onUpdateRecord, onRemoveReco
           <div style={{ fontWeight: 700, fontSize: 14 }}>שלום {employee.name} 👋</div>
           <div className="mono" style={{ fontSize: 12, color: COLORS.muted }}>עדיין לא הצטרפת לאירוע זה</div>
         </div>
-        <Btn variant="green" onClick={() => onAddRecord(event.id, employee.id)}>
-          <LogIn size={15} /> הצטרפות לאירוע
+        <Btn variant="green" onClick={() => onAddRecord(event.id, employee.id, false, "pending")}>
+          <LogIn size={15} /> בקשת הצטרפות לאירוע
         </Btn>
+      </div>
+    );
+  }
+
+  // A request that hasn't been approved by an admin yet: no clock-in/out
+  // controls at all, just a waiting state and a way to cancel the request.
+  if (myRecord.status === "pending") {
+    return (
+      <div style={{ background: COLORS.warnBg, border: `1px solid ${COLORS.warnBorder}`, borderRadius: 9, padding: "14px 16px", marginBottom: 16, display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          <Hourglass size={18} color={COLORS.warnBorder} />
+          <div>
+            <div style={{ fontWeight: 700, fontSize: 14 }}>שלום {employee.name} 👋</div>
+            <div className="mono" style={{ fontSize: 12, color: COLORS.warnBorder }}>הבקשה שלך להצטרפות ממתינה לאישור מנהל</div>
+          </div>
+        </div>
+        <button
+          onClick={() => onRemoveRecord(event.id, myRecord.id)}
+          style={{ fontSize: 12, color: COLORS.rust, background: "none", border: "none", textDecoration: "underline", cursor: "pointer" }}
+        >
+          ביטול הבקשה
+        </button>
       </div>
     );
   }
@@ -1602,7 +2407,7 @@ function QuickClock({ event, employee, onAddRecord, onUpdateRecord, onRemoveReco
     ? `סיימת: ${recordHours(myRecord).toFixed(2)} שעות`
     : checkedIn
     ? `רשומ/ה בכניסה מ־${myRecord.checkIn}`
-    : "הצטרפת לאירוע — עכשיו צריך לרשום כניסה";
+    : "הבקשה אושרה — עכשיו צריך לרשום כניסה";
   const statusColor = checkedOut ? COLORS.muted : checkedIn ? COLORS.green : COLORS.muted;
 
   return (
@@ -1669,14 +2474,15 @@ function TimeButton({ label, time, enabled, color, onClick }) {
 }
 
 function ParticipantsList({ event, employees }) {
-  if (!event.records.length) {
+  const joined = event.records.filter((r) => r.status !== "pending");
+  if (!joined.length) {
     return <div style={{ fontSize: 12.5, color: COLORS.muted, marginBottom: 16 }}>עדיין אין עובדים שהצטרפו לאירוע זה.</div>;
   }
   return (
     <div style={{ marginBottom: 16 }}>
       <div style={{ fontWeight: 700, fontSize: 12.5, color: COLORS.muted, marginBottom: 8 }}>עובדים שהצטרפו לאירוע</div>
       <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-        {event.records.map((r) => {
+        {joined.map((r) => {
           const emp = employees.find((e) => e.id === r.employeeId);
           return (
             <span key={r.id} style={{ background: "#fff", border: `1px solid ${COLORS.border}`, borderRadius: 20, padding: "6px 14px", fontSize: 13, fontWeight: 600 }}>
@@ -1795,6 +2601,7 @@ function RecordRow({ rec, employee, rate, onUpdate, onRemove }) {
 }
 
 function SummaryTab({ events, employees, isAdmin, session, rates, payrollByEmployeeId }) {
+  const [sortDir, setSortDir] = useState("asc"); // asc | desc - alphabetical by name, same as the Workers tab
   const months = useMemo(() => {
     const set = new Set(events.map((e) => monthKey(e.date)));
     return Array.from(set).sort().reverse();
@@ -1832,6 +2639,19 @@ function SummaryTab({ events, employees, isAdmin, session, rates, payrollByEmplo
   );
 
   const exportTitle = `דוח נוכחות מסכם לחישוב שכר - ${monthLabel(selMonth)}`;
+
+  // Per-worker attendance-punch export in Michpal's standard file format
+  // (see the spec shared in chat) - a raw CSV, no title/header rows, since
+  // this file is meant to be imported into Michpal, not read by a person.
+  const exportAttendanceForEmployee = (employeeId, employeeName) => {
+    const rows = buildMichpalAttendanceRows(events, employeeId, selMonth);
+    if (!rows.length) {
+      alert("אין נתוני שעון כניסה/יציאה לעובד/ת זה בחודש זה.");
+      return;
+    }
+    const safeName = (employeeName || "עובד").replace(/\s+/g, "_");
+    exportAoaAsCSV(rows, `attendance-${safeName}-${selMonth}.csv`);
+  };
 
   const exportCSV = () => {
     if (!exportRows.length) return;
@@ -1917,6 +2737,9 @@ function SummaryTab({ events, employees, isAdmin, session, rates, payrollByEmplo
           </select>
           {isAdmin && (
             <>
+              <Btn variant="ghost" small onClick={() => setSortDir((d) => (d === "asc" ? "desc" : "asc"))}>
+                <ArrowUpDown size={13} /> מיון {sortDir === "asc" ? "א-ת" : "ת-א"}
+              </Btn>
               <Btn variant="ghost" small onClick={exportCSV}>
                 <Download size={13} /> CSV
               </Btn>
@@ -1960,9 +2783,15 @@ function SummaryTab({ events, employees, isAdmin, session, rates, payrollByEmplo
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           {visibleEmployees
             .filter((emp) => perEmployee[emp.id])
-            .sort((a, b) => perEmployee[b.id].hours - perEmployee[a.id].hours)
+            .sort((a, b) => (sortDir === "asc" ? a.name.localeCompare(b.name, "he") : b.name.localeCompare(a.name, "he")))
             .map((emp) => (
-              <SummaryRow key={emp.id} employee={emp} data={perEmployee[emp.id]} showPay={isAdmin} />
+              <SummaryRow
+                key={emp.id}
+                employee={emp}
+                data={perEmployee[emp.id]}
+                showPay={isAdmin}
+                onExportAttendance={isAdmin ? () => exportAttendanceForEmployee(emp.id, emp.name) : null}
+              />
             ))}
         </div>
       )}
@@ -1970,15 +2799,15 @@ function SummaryTab({ events, employees, isAdmin, session, rates, payrollByEmplo
   );
 }
 
-function SummaryRow({ employee, data, showPay }) {
+function SummaryRow({ employee, data, showPay, onExportAttendance }) {
   const [open, setOpen] = useState(false);
   const avgPerDay = data.dayCount ? data.hours / data.dayCount : 0;
   const avgHourlyRate = data.hours ? data.pay / data.hours : null;
 
   return (
     <Card style={{ padding: "14px 18px" }}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", cursor: "pointer" }} onClick={() => setOpen((o) => !o)}>
-        <div style={{ fontWeight: 700 }}>{employee.name}</div>
+      <div className="hoverable" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", cursor: "pointer", borderRadius: 6 }} onClick={() => setOpen((o) => !o)}>
+        <div style={{ fontWeight: 700 }} className="title-font">{employee.name}</div>
         <div style={{ display: "flex", alignItems: "center", gap: 16 }}>
           <div className="mono" style={{ fontSize: 12.5, color: COLORS.muted }}>
             {data.dayCount} {data.dayCount === 1 ? "יום עבודה" : "ימי עבודה"}
@@ -2009,6 +2838,13 @@ function SummaryRow({ employee, data, showPay }) {
             <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5, color: COLORS.muted }}>
               <span>תעריף שעתי ממוצע</span>
               <span className="mono">₪{avgHourlyRate.toFixed(1)}/שעה</span>
+            </div>
+          )}
+          {onExportAttendance && (
+            <div style={{ marginTop: 4, paddingTop: 8, borderTop: `1px dashed ${COLORS.border}` }} onClick={(e) => e.stopPropagation()}>
+              <Btn small variant="ghost" onClick={onExportAttendance}>
+                <Download size={12} /> יצוא קובץ נוכחות (מיכפל)
+              </Btn>
             </div>
           )}
         </div>

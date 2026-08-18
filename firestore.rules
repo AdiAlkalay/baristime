@@ -77,6 +77,13 @@ service cloud.firestore {
       allow write: if isAdmin();
     }
 
+    // Private admin-only notes/comments about a worker. Deliberately
+    // admin-only for BOTH read and write, unlike payrollInfo/employeeRates -
+    // the worker themselves must never be able to see these.
+    match /employeeNotes/{employeeId} {
+      allow read, write: if isAdmin();
+    }
+
     // Shared employees(names)+events blob. Any signed-in (anonymous-auth)
     // visitor can read/write it, since this is what lets regular users clock
     // themselves in/out. This is the one place still not locked down per-role
