@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from "react";
-import { Plus, Trash2, Users, CalendarDays, FileBarChart, X, LogIn, LogOut, Pencil, Check, ShieldCheck, UserCircle, ArrowRight, Search, ArrowUpDown, Download, ChevronDown, ChevronUp, FileText, Upload, AlertTriangle, Hourglass, Bell, BellOff, BellRing, Globe } from "lucide-react";
+import { Plus, Trash2, Users, CalendarDays, CalendarPlus, FileBarChart, X, LogIn, LogOut, Pencil, Check, ShieldCheck, UserCircle, ArrowRight, Search, ArrowUpDown, Download, ChevronDown, ChevronUp, FileText, Upload, AlertTriangle, Hourglass, Bell, BellOff, BellRing, Globe, Coffee, GlassWater, Wine, Footprints, MapPin, Star, MessageSquare, Wrench, Clock } from "lucide-react";
 import { subscribeToData, saveData, addEmployeeToSharedData, updateEmployeeName, subscribeToRates, setEmployeeRate, fetchEmployeeRate, subscribeToPayrollInfo, subscribeToEmployeeNotes, setEmployeeNote, uploadForm101File, deleteUserAccount, ensureAuthed } from "./firebase";
 import { ensureAdminSeed, loginUser, registerUser, changePassword, completeProfile, updateUserProfile, fetchMyPayrollInfo, saveForm101, setFreelancerStatus, fetchUser, fetchUserPublic, scrubLegacyBankFields, SESSION_KEY } from "./auth";
 import { LanguageProvider, useLang } from "./i18n";
@@ -103,8 +103,130 @@ function uid() {
   return Math.random().toString(36).slice(2, 10);
 }
 
-function fmtDate(d) {
-  return new Date(d).toLocaleDateString("he-IL", { day: "2-digit", month: "2-digit", year: "numeric" });
+// Worker-type definitions for the per-event crew requirements editor. Icons
+// are purely decorative visual shorthand (not semantically tied to gender -
+// "barman"/"barwoman" are just the role names the bar business uses).
+const CREW_TYPE_DEFS = {
+  barista: { icon: Coffee, labelKey: "crewTypeBarista" },
+  barman: { icon: GlassWater, labelKey: "crewTypeBarman" },
+  barwoman: { icon: Wine, labelKey: "crewTypeBarwoman" },
+  runner: { icon: Footprints, labelKey: "crewTypeRunner" },
+  setup: { icon: Wrench, labelKey: "crewTypeSetup" },
+  custom: { icon: Users, labelKey: "crewTypeCustom" },
+};
+const CREW_TYPE_ORDER = ["barista", "barman", "barwoman", "runner", "setup"];
+
+// Formality 1 = polished/representative look; Formality 2 = no particular
+// look required. Admin-only field (never shown to regular workers). Now a
+// single event-wide choice (along with dress code) rather than per-role.
+const FORMALITY_DEFS = {
+  "1": { icon: Star, labelKey: "formality1" },
+  "2": { icon: Users, labelKey: "formality2" },
+};
+
+// The 4 predefined roles always exist and can't be removed - only their
+// counts change. Custom roles are a separate, freely add/removable list.
+// Dress code + formality are event-wide (one choice covers the whole crew),
+// chosen after the per-role counts.
+function newEventCrew() {
+  return {
+    counts: { barista: 0, barman: 0, barwoman: 0, runner: 0, setup: 0 },
+    requirements: { barista: "", barman: "", barwoman: "", runner: "", setup: "" },
+    customRoles: [],
+    dressCode: "",
+    formality: "1",
+  };
+}
+
+// A totally optional, separate work session attached to an event - e.g. the
+// day-before setup/build day, with its own date/time and (optionally) its
+// own flat global rate. Unlike the event's own crew, it has no per-role
+// breakdown or headcount cap - a worker either joins it as a construction
+// worker or doesn't. `event.construction` is null when unused.
+function newEventConstruction() {
+  return { date: "", time: "", endTime: "", globalRate: null, description: "" };
+}
+
+// Computes, for one event, the list of crew roles that were actually
+// requested (count > 0) - both fixed types and named custom roles - along
+// with how many APPROVED workers have joined as each so far. Pending
+// (not-yet-approved) requests don't count against the cap - only approved
+// ones do ("5 requested to join and were accepted"). A role is "full" once
+// approved >= needed, at which point it's excluded from the join dropdown
+// and shown struck-through/red in the crew summary.
+function getEventRoleAvailability(event) {
+  const crew = event?.crew;
+  if (!crew) return [];
+  // Only EVENT-context approved records count against the event's own crew
+  // caps - a separate construction phase (see newEventConstruction()) is a
+  // distinct work session with its own join flow and no role/capacity
+  // concept, so its workers must never count against the event's roles.
+  const approvedRecords = (event.records || []).filter((r) => r.status !== "pending" && (r.context || "event") === "event");
+  const approvedCountFor = (roleKey) => approvedRecords.filter((r) => r.role === roleKey).length;
+  const roles = [];
+  CREW_TYPE_ORDER.forEach((k) => {
+    const needed = Number(crew.counts?.[k]) || 0;
+    if (needed > 0) {
+      const approved = approvedCountFor(k);
+      roles.push({ key: k, isCustom: false, labelKey: CREW_TYPE_DEFS[k].labelKey, icon: CREW_TYPE_DEFS[k].icon, needed, approved, full: approved >= needed, requirement: (crew.requirements?.[k] || "").trim() });
+    }
+  });
+  (crew.customRoles || []).forEach((r) => {
+    const needed = Number(r.count) || 0;
+    const label = (r.label || "").trim();
+    if (needed > 0 && label) {
+      const approved = approvedCountFor(r.id);
+      roles.push({ key: r.id, isCustom: true, label, icon: CREW_TYPE_DEFS.custom.icon, needed, approved, full: approved >= needed, requirement: (r.requirement || "").trim() });
+    }
+  });
+  return roles;
+}
+
+// Groups an event's APPROVED records by their assigned worker-type role, in
+// the same order as the crew editor (fixed types, then custom roles), with
+// any records that have no role (or a role no longer defined on the event's
+// crew - e.g. added directly by an admin, or a custom role since removed)
+// collected into a trailing "other" group. Used so the admin's worker list
+// reads as short grouped sections instead of one long flat list.
+function groupApprovedRecordsByRole(event) {
+  const allApproved = (event.records || []).filter((r) => r.status !== "pending");
+  const constructionRecords = allApproved.filter((r) => r.context === "construction");
+  const records = allApproved.filter((r) => (r.context || "event") === "event");
+  const byRole = {};
+  records.forEach((rec) => {
+    const key = rec.role || "__other__";
+    if (!byRole[key]) byRole[key] = [];
+    byRole[key].push(rec);
+  });
+
+  const groups = [];
+  // Construction workers are shown as their own leading group (the
+  // construction phase typically happens before the event itself), kept
+  // entirely separate from the event's own role groups below.
+  if (constructionRecords.length) {
+    groups.push({ key: "__construction__", labelKey: "constructionWorkersGroup", label: null, icon: CREW_TYPE_DEFS.setup.icon, records: constructionRecords });
+  }
+  CREW_TYPE_ORDER.forEach((k) => {
+    if (byRole[k]?.length) {
+      groups.push({ key: k, labelKey: CREW_TYPE_DEFS[k].labelKey, label: null, icon: CREW_TYPE_DEFS[k].icon, records: byRole[k] });
+      delete byRole[k];
+    }
+  });
+  (event.crew?.customRoles || []).forEach((r) => {
+    if (byRole[r.id]?.length) {
+      groups.push({ key: r.id, labelKey: null, label: r.label, icon: CREW_TYPE_DEFS.custom.icon, records: byRole[r.id] });
+      delete byRole[r.id];
+    }
+  });
+  const leftover = Object.keys(byRole).flatMap((k) => byRole[k]);
+  if (leftover.length) {
+    groups.push({ key: "__other__", labelKey: "otherWorkersGroup", label: null, icon: Users, records: leftover });
+  }
+  return groups;
+}
+
+function fmtDate(d, locale = "he-IL") {
+  return new Date(d).toLocaleDateString(locale, { day: "2-digit", month: "2-digit", year: "numeric" });
 }
 
 function todayISO() {
@@ -162,10 +284,10 @@ function monthKey(dateStr) {
   return dateStr ? dateStr.slice(0, 7) : "";
 }
 
-function monthLabel(key) {
+function monthLabel(key, locale = "he-IL") {
   if (!key) return "";
   const [y, m] = key.split("-").map(Number);
-  return new Date(y, m - 1, 1).toLocaleDateString("he-IL", { month: "long", year: "numeric" });
+  return new Date(y, m - 1, 1).toLocaleDateString(locale, { month: "long", year: "numeric" });
 }
 
 // Groups an already-sorted list of events into [monthKey, events[]] pairs,
@@ -190,18 +312,22 @@ function groupByMonth(list) {
 // haven't actually worked the event yet, and shouldn't inflate day counts
 // or show up as a phantom zero-hour row in anyone's summary.
 function computeMonthSummary(events, selMonth, rates) {
-  const monthEvents = events.filter((e) => monthKey(e.date) === selMonth);
   const map = {};
-  for (const ev of monthEvents) {
+  for (const ev of events) {
     for (const rec of ev.records) {
       if (rec.status === "pending") continue;
+      // A construction-phase record is attributed to the CONSTRUCTION's own
+      // date (which can fall in a different month than the event itself -
+      // e.g. building the day before), not the event's date.
+      const effDate = (rec.context === "construction" && ev.construction?.date) ? ev.construction.date : ev.date;
+      if (monthKey(effDate) !== selMonth) continue;
       const { hours, pay, effRate } = recordPay(rec, rates?.[rec.employeeId]);
       if (!map[rec.employeeId]) map[rec.employeeId] = { hours: 0, pay: 0, byEvent: [], days: new Set() };
       const entry = map[rec.employeeId];
       entry.hours += hours;
       entry.pay += pay;
-      entry.byEvent.push({ eventName: ev.name, date: ev.date, hours, pay, effRate });
-      entry.days.add(ev.date);
+      entry.byEvent.push({ eventName: ev.name, date: effDate, hours, pay, effRate });
+      entry.days.add(effDate);
     }
   }
   Object.values(map).forEach((v) => { v.dayCount = v.days.size; });
@@ -1023,10 +1149,11 @@ function MainApp({ session, onLogout, onUpdateSession }) {
     setData((d) => ({ ...d, employees: d.employees.map((e) => (e.id === id ? { ...e, ...patch } : e)) }));
   }, []);
 
-  const addEvent = useCallback((name, date) => {
+  const addEvent = useCallback((eventData) => {
     const id = uid();
-    setData((d) => ({ ...d, events: [{ id, name, date, details: "", records: [] }, ...d.events] }));
+    setData((d) => ({ ...d, events: [{ id, records: [], details: "", location: "", time: "", endTime: null, globalRate: null, adminComments: "", crew: newEventCrew(), construction: null, ...eventData }, ...d.events] }));
     setActiveEventId(id);
+    return id;
   }, []);
 
   const removeEvent = useCallback((id) => {
@@ -1038,7 +1165,7 @@ function MainApp({ session, onLogout, onUpdateSession }) {
     setData((d) => ({ ...d, events: d.events.map((e) => (e.id === id ? { ...e, ...patch } : e)) }));
   }, []);
 
-  const addRecord = useCallback(async (eventId, employeeId, autoCheckIn, status) => {
+  const addRecord = useCallback(async (eventId, employeeId, autoCheckIn, status, role, context) => {
     // Snapshot the employee's CURRENT default rate onto the new record right
     // now, so a later change to their default rate never retroactively
     // changes pay for this event. Admin already has the live rates map;
@@ -1048,13 +1175,28 @@ function MainApp({ session, onLogout, onUpdateSession }) {
     if (!isAdmin) {
       hourlyRate = await fetchEmployeeRate(employeeId);
     }
+    const ctx = context || "event";
     setData((d) => ({
       ...d,
-      events: d.events.map((e) =>
-        e.id === eventId
-          ? { ...e, records: [...e.records, { id: uid(), employeeId, status: status || "approved", checkIn: autoCheckIn ? nowTimeStr() : null, checkOut: null, manualHours: null, payMode: "hourly", globalAmount: null, hourlyRate }] }
-          : e
-      ),
+      events: d.events.map((e) => {
+        if (e.id !== eventId) return e;
+        // A worker's pay for this event is made up of a global rate (if the
+        // admin set one for that specific context - the event itself or its
+        // separate construction phase) or their own hourly rate otherwise.
+        // This picks the right default automatically at join time; the
+        // admin can still override per-record afterward via the existing
+        // pay-mode controls.
+        const ctxGlobalRate = ctx === "construction" ? e.construction?.globalRate : e.globalRate;
+        const hasGlobal = ctxGlobalRate != null && ctxGlobalRate !== "";
+        const newRecord = {
+          id: uid(), employeeId, status: status || "approved",
+          checkIn: autoCheckIn ? nowTimeStr() : null, checkOut: null, manualHours: null,
+          payMode: hasGlobal ? "global" : "hourly",
+          globalAmount: hasGlobal ? ctxGlobalRate : null,
+          hourlyRate, arrivalTime: null, role: role || null, context: ctx,
+        };
+        return { ...e, records: [...e.records, newRecord] };
+      }),
     }));
   }, [rates, isAdmin]);
 
@@ -1181,6 +1323,7 @@ function MainApp({ session, onLogout, onUpdateSession }) {
         <div style={{ background: COLORS.paperDeep, borderBottom: `1px solid ${COLORS.border}` }}>
           <div className="tabs-inner" style={{ maxWidth: 880, margin: "0 auto", display: "flex" }}>
             {[
+              ...(isAdmin ? [{ id: "create", label: t("tabCreateEvent"), icon: CalendarPlus }] : []),
               { id: "events", label: t("tabEvents"), icon: CalendarDays },
               { id: "employees", label: t("tabWorkers"), icon: Users },
               { id: "summary", label: t("tabSummary"), icon: FileBarChart },
@@ -1219,6 +1362,15 @@ function MainApp({ session, onLogout, onUpdateSession }) {
           />
         ) : (
           <>
+            {tab === "create" && isAdmin && (
+              <CreateEventTab
+                onAddEvent={addEvent}
+                onGoToEvent={(id) => {
+                  setActiveEventId(id);
+                  setTab("events");
+                }}
+              />
+            )}
             {tab === "employees" && (
               <EmployeesTab
                 employees={data.employees}
@@ -1793,6 +1945,7 @@ function EditWorkerDialog({ employee, payroll, onCancel, onSave }) {
 }
 
 function EmployeeRow({ emp, rate, payroll, note, onSetNote, expanded, onToggleExpand, onRemove, onEdit, onSetRate }) {
+  const { t } = useLang();
   const [editing, setEditing] = useState(false);
   const [rateInput, setRateInput] = useState(rate ?? "");
   const [editingNote, setEditingNote] = useState(false);
@@ -1816,11 +1969,11 @@ function EmployeeRow({ emp, rate, payroll, note, onSetNote, expanded, onToggleEx
             {emp.name}
             {payroll?.isFreelancer && (
               <span className="mono" style={{ fontSize: 10, fontWeight: 700, color: COLORS.brassDark, background: COLORS.paperDeep, border: `1px solid ${COLORS.border}`, borderRadius: 20, padding: "1px 8px" }}>
-                עצמאי
+                {t("freelancerBadge")}
               </span>
             )}
             {note && (
-              <span title="יש הערת מנהל על עובד/ת זה" style={{ display: "flex", alignItems: "center" }}>
+              <span title={t("hasManagerNote")} style={{ display: "flex", alignItems: "center" }}>
                 <Pencil size={11} color={COLORS.warnBorder} />
               </span>
             )}
@@ -1831,13 +1984,13 @@ function EmployeeRow({ emp, rate, payroll, note, onSetNote, expanded, onToggleEx
                 type="number"
                 value={rateInput}
                 onChange={(e) => setRateInput(e.target.value)}
-                placeholder="תעריף לשעה"
+                placeholder={t("hourlyRatePlaceholder")}
                 style={{ width: 120, padding: "6px 8px", border: `1px solid ${COLORS.border}`, borderRadius: 6 }}
               />
             </div>
           ) : (
             <div style={{ fontSize: 12.5, color: COLORS.muted, marginRight: 20 }} className="mono">
-              {rate ? `₪${rate} לשעה` : "ללא תעריף"}
+              {rate ? `₪${rate} ${t("perHour")}` : t("noRate")}
             </div>
           )}
         </div>
@@ -1854,14 +2007,14 @@ function EmployeeRow({ emp, rate, payroll, note, onSetNote, expanded, onToggleEx
               <Check size={13} />
             </Btn>
           ) : (
-            <Btn small variant="ghost" onClick={() => setEditing(true)} title="עריכת תעריף">
+            <Btn small variant="ghost" onClick={() => setEditing(true)} title={t("editRate")}>
               <Pencil size={13} />
             </Btn>
           )}
-          <Btn small variant="ghost" onClick={onEdit} title="עריכת פרטי עובד/ת">
+          <Btn small variant="ghost" onClick={onEdit} title={t("editWorkerDetails")}>
             <Users size={13} />
           </Btn>
-          <Btn small variant="danger" onClick={onRemove} title="הסרת עובד מהרשימה">
+          <Btn small variant="danger" onClick={onRemove} title={t("removeFromList")}>
             <Trash2 size={13} />
           </Btn>
         </div>
@@ -1870,33 +2023,33 @@ function EmployeeRow({ emp, rate, payroll, note, onSetNote, expanded, onToggleEx
       {expanded && !editing && (
         <div style={{ marginTop: 12, paddingTop: 12, borderTop: `1px dashed ${COLORS.border}` }}>
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, fontSize: 13, marginBottom: 10 }}>
-            <div><span style={{ color: COLORS.muted }}>טלפון: </span>{payroll?.phone || "—"}</div>
-            <div><span style={{ color: COLORS.muted }}>תעריף: </span>{rate ? `₪${rate}` : "—"}</div>
-            <div><span style={{ color: COLORS.muted }}>מספר בנק: </span>{payroll?.bankNumber || "—"}</div>
-            <div><span style={{ color: COLORS.muted }}>מספר סניף: </span>{payroll?.branchNumber || "—"}</div>
-            <div><span style={{ color: COLORS.muted }}>מספר חשבון: </span>{payroll?.accountNumber || "—"}</div>
+            <div><span style={{ color: COLORS.muted }}>{t("phoneLabel")}: </span>{payroll?.phone || "—"}</div>
+            <div><span style={{ color: COLORS.muted }}>{t("rateLabel")}: </span>{rate ? `₪${rate}` : "—"}</div>
+            <div><span style={{ color: COLORS.muted }}>{t("bankNumberLabel")}: </span>{payroll?.bankNumber || "—"}</div>
+            <div><span style={{ color: COLORS.muted }}>{t("branchNumberLabel")}: </span>{payroll?.branchNumber || "—"}</div>
+            <div><span style={{ color: COLORS.muted }}>{t("accountNumberLabel")}: </span>{payroll?.accountNumber || "—"}</div>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13 }}>
             <FileText size={14} color={payroll?.form101Url ? COLORS.green : COLORS.muted} />
             {payroll?.form101Url ? (
               <a href={payroll.form101Url} target="_blank" rel="noopener noreferrer" style={{ color: COLORS.brassDark, fontWeight: 700, textDecoration: "underline" }}>
-                {payroll.form101FileName || "צפייה בטופס 101"}
+                {payroll.form101FileName || t("viewUploadedForm")}
               </a>
             ) : (
-              <span style={{ color: COLORS.muted }}>טופס 101 לא הועלה</span>
+              <span style={{ color: COLORS.muted }}>{t("form101NotUploaded")}</span>
             )}
           </div>
-          {!payroll && <div style={{ color: COLORS.muted, marginTop: 8 }}>העובד/ת טרם השלימ/ה פרטים אישיים.</div>}
+          {!payroll && <div style={{ color: COLORS.muted, marginTop: 8 }}>{t("profileNotCompleted")}</div>}
 
           <div style={{ marginTop: 12, paddingTop: 12, borderTop: `1px dashed ${COLORS.border}` }} onClick={(e) => e.stopPropagation()}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 6 }}>
-              <span style={{ fontSize: 12, color: COLORS.muted }}>הערת מנהל (פרטי)</span>
+              <span style={{ fontSize: 12, color: COLORS.muted }}>{t("managerNotePrivate")}</span>
               {!editingNote && (
                 <button
                   onClick={() => setEditingNote(true)}
                   style={{ display: "flex", alignItems: "center", gap: 4, background: "none", border: "none", color: COLORS.brassDark, fontSize: 12, cursor: "pointer", padding: 0 }}
                 >
-                  <Pencil size={12} /> {note ? "עריכה" : "הוספת הערה"}
+                  <Pencil size={12} /> {note ? t("editNote") : t("addNote")}
                 </button>
               )}
             </div>
@@ -1905,20 +2058,20 @@ function EmployeeRow({ emp, rate, payroll, note, onSetNote, expanded, onToggleEx
                 <textarea
                   value={noteInput}
                   onChange={(e) => setNoteInput(e.target.value)}
-                  placeholder="הערה פרטית על העובד/ת — נראית למנהלים בלבד..."
+                  placeholder={t("notePlaceholder")}
                   rows={3}
                   autoFocus
                   style={{ width: "100%", padding: "8px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7, marginBottom: 8, boxSizing: "border-box", fontFamily: "inherit", resize: "vertical" }}
                 />
                 <div style={{ display: "flex", gap: 6 }}>
-                  <Btn small variant="green" onClick={saveNote}><Check size={12} /> שמירה</Btn>
-                  <Btn small variant="ghost" onClick={() => { setNoteInput(note || ""); setEditingNote(false); }}><X size={12} /> ביטול</Btn>
+                  <Btn small variant="green" onClick={saveNote}><Check size={12} /> {t("save")}</Btn>
+                  <Btn small variant="ghost" onClick={() => { setNoteInput(note || ""); setEditingNote(false); }}><X size={12} /> {t("cancel")}</Btn>
                 </div>
               </div>
             ) : note ? (
               <div style={{ fontWeight: 700, fontSize: 13.5, color: COLORS.text, whiteSpace: "pre-wrap" }}>{note}</div>
             ) : (
-              <div style={{ fontSize: 12.5, color: COLORS.muted }}>אין הערות על עובד/ת זה.</div>
+              <div style={{ fontSize: 12.5, color: COLORS.muted }}>{t("noNotesYet")}</div>
             )}
           </div>
         </div>
@@ -1935,43 +2088,454 @@ function EmptyState({ text }) {
   );
 }
 
+// Best-effort Google Places autocomplete for the event location field. Only
+// activates if a VITE_GOOGLE_MAPS_API_KEY is configured (see chat for setup
+// instructions) - otherwise this is just a normal manual-entry text input,
+// which also always stays available as a fallback even when the key IS
+// configured (the field never stops accepting free text).
+function LocationInput({ value, onChange, placeholder }) {
+  const inputRef = useRef(null);
+  const autocompleteRef = useRef(null);
+  const [apiReady, setApiReady] = useState(false);
+  const apiKey = (typeof import.meta !== "undefined" && import.meta.env && import.meta.env.VITE_GOOGLE_MAPS_API_KEY) || null;
+
+  useEffect(() => {
+    if (!apiKey) return;
+    if (window.google?.maps?.places) {
+      setApiReady(true);
+      return;
+    }
+    const existing = document.getElementById("google-maps-script");
+    if (existing) {
+      existing.addEventListener("load", () => setApiReady(true));
+      return;
+    }
+    const script = document.createElement("script");
+    script.id = "google-maps-script";
+    script.src = `https://maps.googleapis.com/maps/api/js?key=${apiKey}&libraries=places`;
+    script.async = true;
+    script.onload = () => setApiReady(true);
+    document.head.appendChild(script);
+  }, [apiKey]);
+
+  useEffect(() => {
+    if (!apiReady || !inputRef.current || autocompleteRef.current) return;
+    try {
+      autocompleteRef.current = new window.google.maps.places.Autocomplete(inputRef.current, {
+        fields: ["formatted_address", "name"],
+      });
+      autocompleteRef.current.addListener("place_changed", () => {
+        const place = autocompleteRef.current.getPlace();
+        const address = place?.formatted_address || place?.name;
+        if (address) onChange(address);
+      });
+    } catch (e) {
+      // ignore - just stays a plain manual input
+    }
+  }, [apiReady]); // eslint-disable-line
+
+  return (
+    <div>
+      <div style={{ position: "relative" }}>
+        <MapPin size={14} color={COLORS.muted} style={{ position: "absolute", top: "50%", right: 10, transform: "translateY(-50%)", pointerEvents: "none" }} />
+        <input
+          ref={inputRef}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          placeholder={placeholder}
+          style={{ width: "100%", padding: "8px 32px 8px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7, boxSizing: "border-box" }}
+        />
+      </div>
+    </div>
+  );
+}
+
+// Editable crew requirements for an event: the 4 predefined roles always
+// appear with a count field (can't be removed - a count of 0 just means
+// "not needed"), plus a separate freely add/removable list of custom roles.
+// Dress code and formality are a single event-wide choice, shown after the
+// per-role counts (not per-role) - admin-only field, never shown to workers.
+function CrewRequirementsEditor({ crew, onChange }) {
+  const { t } = useLang();
+  const counts = crew?.counts || {};
+  const requirements = crew?.requirements || {};
+  const customRoles = crew?.customRoles || [];
+
+  const setCount = (type, value) => onChange({ ...crew, counts: { ...counts, [type]: value } });
+  const setRequirement = (type, value) => onChange({ ...crew, requirements: { ...requirements, [type]: value } });
+  const updateCustomRole = (id, patch) => onChange({ ...crew, customRoles: customRoles.map((r) => (r.id === id ? { ...r, ...patch } : r)) });
+  const removeCustomRole = (id) => onChange({ ...crew, customRoles: customRoles.filter((r) => r.id !== id) });
+  const addCustomRole = () => onChange({ ...crew, customRoles: [...customRoles, { id: uid(), label: "", count: 1, requirement: "" }] });
+
+  return (
+    <div>
+      <div className="title-font" style={{ fontSize: 14, marginBottom: 8 }}>{t("crewSectionTitle")}</div>
+
+      <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 12 }}>
+        {CREW_TYPE_ORDER.map((typeKey) => {
+          const TypeIcon = CREW_TYPE_DEFS[typeKey].icon;
+          return (
+            <div key={typeKey} style={{ border: `1px solid ${COLORS.border}`, borderRadius: 8, padding: "8px 10px" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 6 }}>
+                <TypeIcon size={16} color={COLORS.brassDark} />
+                <span style={{ flex: 1, fontSize: 13.5, fontWeight: 600 }}>{t(CREW_TYPE_DEFS[typeKey].labelKey)}</span>
+                <input
+                  type="number"
+                  min={0}
+                  value={counts[typeKey] ?? 0}
+                  onChange={(e) => setCount(typeKey, e.target.value)}
+                  title={t("countLabel")}
+                  style={{ width: 70, padding: "6px 8px", border: `1px solid ${COLORS.border}`, borderRadius: 6 }}
+                />
+              </div>
+              <input
+                value={requirements[typeKey] || ""}
+                onChange={(e) => setRequirement(typeKey, e.target.value)}
+                placeholder={t("roleRequirementPlaceholder")}
+                style={{ width: "100%", padding: "6px 8px", border: `1px solid ${COLORS.border}`, borderRadius: 6, boxSizing: "border-box", fontSize: 12.5 }}
+              />
+            </div>
+          );
+        })}
+      </div>
+
+      {customRoles.length > 0 && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 10 }}>
+          {customRoles.map((role) => {
+            const TypeIcon = CREW_TYPE_DEFS.custom.icon;
+            return (
+              <div key={role.id} style={{ border: `1px solid ${COLORS.border}`, borderRadius: 8, padding: "8px 10px" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
+                  <TypeIcon size={16} color={COLORS.brassDark} />
+                  <input
+                    value={role.label}
+                    onChange={(e) => updateCustomRole(role.id, { label: e.target.value })}
+                    placeholder={t("customTypeLabelPlaceholder")}
+                    style={{ flex: 1, minWidth: 100, padding: "6px 8px", border: `1px solid ${COLORS.border}`, borderRadius: 6 }}
+                  />
+                  <input
+                    type="number"
+                    min={0}
+                    value={role.count}
+                    onChange={(e) => updateCustomRole(role.id, { count: e.target.value })}
+                    title={t("countLabel")}
+                    style={{ width: 70, padding: "6px 8px", border: `1px solid ${COLORS.border}`, borderRadius: 6 }}
+                  />
+                  <Btn small variant="danger" onClick={() => removeCustomRole(role.id)} title={t("removeWorkerType")}><Trash2 size={12} /></Btn>
+                </div>
+                <input
+                  value={role.requirement || ""}
+                  onChange={(e) => updateCustomRole(role.id, { requirement: e.target.value })}
+                  placeholder={t("roleRequirementPlaceholder")}
+                  style={{ width: "100%", padding: "6px 8px", border: `1px solid ${COLORS.border}`, borderRadius: 6, boxSizing: "border-box", fontSize: 12.5 }}
+                />
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      <Btn variant="ghost" small onClick={addCustomRole} style={{ marginBottom: 18 }}><Plus size={13} /> {t("addWorkerType")}</Btn>
+
+      <div style={{ borderTop: `1px dashed ${COLORS.border}`, paddingTop: 12 }}>
+        <input
+          value={crew?.dressCode || ""}
+          onChange={(e) => onChange({ ...crew, dressCode: e.target.value })}
+          placeholder={t("dressCodePlaceholder")}
+          style={{ width: "100%", padding: "6px 8px", border: `1px solid ${COLORS.border}`, borderRadius: 6, marginBottom: 10, boxSizing: "border-box" }}
+        />
+        <div style={{ display: "flex", gap: 14, alignItems: "center", flexWrap: "wrap" }}>
+          <span style={{ fontSize: 12, color: COLORS.muted }}>{t("formalityLabel")}:</span>
+          {["1", "2"].map((f) => {
+            const FIcon = FORMALITY_DEFS[f].icon;
+            return (
+              <label key={f} style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 12.5, cursor: "pointer" }}>
+                <input type="radio" name="formality-global" checked={crew?.formality === f} onChange={() => onChange({ ...crew, formality: f })} />
+                <FIcon size={13} color={COLORS.brassDark} /> {t(FORMALITY_DEFS[f].labelKey)}
+              </label>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// Shared by both event creation (CreateEventTab) and event editing (inside
+// EventsTab) - identical field set and capability in both modes, per spec.
+function EventForm({ initialEvent, onSubmit, submitLabel }) {
+  const { t } = useLang();
+  const [name, setName] = useState(initialEvent?.name || "");
+  const [location, setLocation] = useState(initialEvent?.location || "");
+  const [description, setDescription] = useState(initialEvent?.details || "");
+  const [date, setDate] = useState(initialEvent?.date || todayISO());
+  const [startTime, setStartTime] = useState(initialEvent?.time || "");
+  const [endTime, setEndTime] = useState(initialEvent?.endTime || "");
+  const [globalRate, setGlobalRate] = useState(initialEvent?.globalRate ?? "");
+  const [adminComments, setAdminComments] = useState(initialEvent?.adminComments || "");
+  const [crew, setCrew] = useState(initialEvent?.crew || newEventCrew());
+  const [constructionEnabled, setConstructionEnabled] = useState(!!initialEvent?.construction);
+  const [construction, setConstruction] = useState(initialEvent?.construction || newEventConstruction());
+  const [error, setError] = useState("");
+
+  const submit = () => {
+    if (!name.trim()) {
+      setError(t("eventNameRequired"));
+      return;
+    }
+    if (!endTime) {
+      setError(t("endTimeRequired"));
+      return;
+    }
+    if (constructionEnabled && !construction.endTime) {
+      setError(t("constructionEndTimeRequired"));
+      return;
+    }
+    setError("");
+    onSubmit({
+      name: name.trim(),
+      location,
+      details: description,
+      date,
+      time: startTime,
+      endTime,
+      globalRate: globalRate === "" ? null : Number(globalRate),
+      adminComments,
+      crew: {
+        counts: Object.fromEntries(CREW_TYPE_ORDER.map((k) => [k, Number(crew.counts?.[k]) || 0])),
+        requirements: Object.fromEntries(CREW_TYPE_ORDER.map((k) => [k, (crew.requirements?.[k] || "").trim()])),
+        customRoles: (crew.customRoles || [])
+          .map((r) => ({ ...r, count: Number(r.count) || 0, requirement: (r.requirement || "").trim() }))
+          .filter((r) => r.label.trim() !== "" || r.count > 0),
+        dressCode: crew.dressCode || "",
+        formality: crew.formality || "1",
+      },
+      construction: constructionEnabled
+        ? {
+            date: construction.date || date,
+            time: construction.time || "",
+            endTime: construction.endTime,
+            globalRate: construction.globalRate === "" || construction.globalRate == null ? null : Number(construction.globalRate),
+            description: construction.description || "",
+          }
+        : null,
+    });
+  };
+
+  return (
+    <div>
+      <ErrorMsg text={error} />
+      <input
+        placeholder={t("eventNameLabel")}
+        value={name}
+        onChange={(e) => setName(e.target.value)}
+        style={{ width: "100%", padding: "8px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7, marginBottom: 8, boxSizing: "border-box", fontWeight: 700 }}
+      />
+      <div style={{ marginBottom: 8 }}>
+        <LocationInput value={location} onChange={setLocation} placeholder={t("locationPlaceholder")} />
+      </div>
+      <textarea
+        value={description}
+        onChange={(e) => setDescription(e.target.value)}
+        placeholder={t("descriptionPlaceholder")}
+        rows={3}
+        style={{ width: "100%", padding: "8px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7, marginBottom: 8, boxSizing: "border-box", fontFamily: "inherit", resize: "vertical" }}
+      />
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
+        <div style={{ flex: 1, minWidth: 130 }}>
+          <div style={{ fontSize: 11, color: COLORS.muted, marginBottom: 3 }}>{t("dateLabel")}</div>
+          <input type="date" value={date} onChange={(e) => setDate(e.target.value)} style={{ width: "100%", padding: "8px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7, boxSizing: "border-box" }} />
+        </div>
+        <div style={{ flex: 1, minWidth: 110 }}>
+          <div style={{ fontSize: 11, color: COLORS.muted, marginBottom: 3 }}>{t("startTimeLabel")}</div>
+          <input type="time" value={startTime} onChange={(e) => setStartTime(e.target.value)} style={{ width: "100%", padding: "8px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7, boxSizing: "border-box" }} />
+        </div>
+        <div style={{ flex: 1, minWidth: 110 }}>
+          <div style={{ fontSize: 11, color: COLORS.muted, marginBottom: 3 }}>{t("endTimeLabel")}</div>
+          <input type="time" value={endTime} onChange={(e) => setEndTime(e.target.value)} style={{ width: "100%", padding: "8px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7, boxSizing: "border-box" }} />
+        </div>
+      </div>
+      <input
+        type="number"
+        value={globalRate}
+        onChange={(e) => setGlobalRate(e.target.value)}
+        placeholder={t("globalRateLabel")}
+        style={{ width: "100%", padding: "8px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7, marginBottom: 16, boxSizing: "border-box" }}
+      />
+
+      <CrewRequirementsEditor crew={crew} onChange={setCrew} />
+
+      <div style={{ marginTop: 16, borderTop: `1px dashed ${COLORS.border}`, paddingTop: 14 }}>
+        <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13.5, fontWeight: 700, cursor: "pointer", userSelect: "none", marginBottom: constructionEnabled ? 10 : 0 }}>
+          <input type="checkbox" checked={constructionEnabled} onChange={(e) => setConstructionEnabled(e.target.checked)} style={{ cursor: "pointer" }} />
+          <Wrench size={15} color={COLORS.brassDark} /> {t("constructionEnableLabel")}
+        </label>
+        {constructionEnabled && (
+          <div>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
+              <div style={{ flex: 1, minWidth: 130 }}>
+                <div style={{ fontSize: 11, color: COLORS.muted, marginBottom: 3 }}>{t("constructionDateLabel")}</div>
+                <input type="date" value={construction.date || date} onChange={(e) => setConstruction({ ...construction, date: e.target.value })} style={{ width: "100%", padding: "8px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7, boxSizing: "border-box" }} />
+              </div>
+              <div style={{ flex: 1, minWidth: 110 }}>
+                <div style={{ fontSize: 11, color: COLORS.muted, marginBottom: 3 }}>{t("constructionStartTimeLabel")}</div>
+                <input type="time" value={construction.time} onChange={(e) => setConstruction({ ...construction, time: e.target.value })} style={{ width: "100%", padding: "8px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7, boxSizing: "border-box" }} />
+              </div>
+              <div style={{ flex: 1, minWidth: 110 }}>
+                <div style={{ fontSize: 11, color: COLORS.muted, marginBottom: 3 }}>{t("constructionEndTimeLabel")}</div>
+                <input type="time" value={construction.endTime} onChange={(e) => setConstruction({ ...construction, endTime: e.target.value })} style={{ width: "100%", padding: "8px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7, boxSizing: "border-box" }} />
+              </div>
+            </div>
+            <input
+              type="number"
+              value={construction.globalRate ?? ""}
+              onChange={(e) => setConstruction({ ...construction, globalRate: e.target.value })}
+              placeholder={t("constructionGlobalRateLabel")}
+              style={{ width: "100%", padding: "8px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7, marginBottom: 8, boxSizing: "border-box" }}
+            />
+            <textarea
+              value={construction.description}
+              onChange={(e) => setConstruction({ ...construction, description: e.target.value })}
+              placeholder={t("constructionDescriptionPlaceholder")}
+              rows={2}
+              style={{ width: "100%", padding: "8px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7, boxSizing: "border-box", fontFamily: "inherit", resize: "vertical" }}
+            />
+          </div>
+        )}
+      </div>
+
+      <div style={{ marginTop: 16 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 12, color: COLORS.warnBorder, marginBottom: 4, fontWeight: 700 }}>
+          <MessageSquare size={13} /> {t("adminCommentsLabel")}
+        </div>
+        <textarea
+          value={adminComments}
+          onChange={(e) => setAdminComments(e.target.value)}
+          placeholder={t("adminCommentsPlaceholder")}
+          rows={2}
+          style={{ width: "100%", padding: "8px 10px", border: `1px solid ${COLORS.warnBorder}`, borderRadius: 7, marginBottom: 16, boxSizing: "border-box", fontFamily: "inherit", resize: "vertical", background: COLORS.warnBg }}
+        />
+      </div>
+
+      <Btn variant="brass" style={{ width: "100%", justifyContent: "center" }} onClick={submit}>
+        {submitLabel}
+      </Btn>
+    </div>
+  );
+}
+
+// Admin-only first tab: dedicated event-creation page (replaces the old
+// inline "new event" mini-form that used to live at the top of the events list).
+function CreateEventTab({ onAddEvent, onGoToEvent }) {
+  const { t } = useLang();
+  const [success, setSuccess] = useState(false);
+  const [lastEventId, setLastEventId] = useState(null);
+
+  const handleSubmit = (eventData) => {
+    const id = onAddEvent(eventData);
+    setLastEventId(id);
+    setSuccess(true);
+  };
+
+  return (
+    <Card>
+      <div className="title-font" style={{ fontSize: 18, marginBottom: 14 }}>{t("createEventTitle")}</div>
+      {success && (
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap", background: "#E8F0E9", border: `1px solid ${COLORS.green}`, borderRadius: 8, padding: "10px 14px", marginBottom: 14 }}>
+          <span style={{ color: COLORS.green, fontWeight: 700, fontSize: 13 }}>{t("eventCreatedSuccess")}</span>
+          <Btn small variant="green" onClick={() => onGoToEvent(lastEventId)}>{t("goToEvent")}</Btn>
+        </div>
+      )}
+      <EventForm key={lastEventId || "new"} onSubmit={handleSubmit} submitLabel={t("createEventButton")} />
+    </Card>
+  );
+}
+
+// Shows the crew requirements for an event's detail pane. Regular workers
+// only ever see role names (and the shared dress code) - never headcounts or
+// formality, which are admin-only fields. A role that has reached its
+// approved-worker cap is shown struck-through in red for everyone, so
+// regular workers understand at a glance why it's no longer selectable when
+// requesting to join.
+function CrewSummary({ event, isAdmin }) {
+  const { t } = useLang();
+  const crew = event?.crew;
+  if (!crew) return null;
+  const roles = getEventRoleAvailability(event);
+  if (!roles.length) return null;
+  const FIcon = FORMALITY_DEFS[crew.formality]?.icon;
+
+  return (
+    <div style={{ marginTop: 10 }}>
+      <div style={{ fontWeight: 700, fontSize: 12.5, color: COLORS.muted, marginBottom: 6 }}>{t("crewNeededLabel")}</div>
+      <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 6 }}>
+        {roles.map((r) => {
+          const TypeIcon = r.icon;
+          const label = r.isCustom ? r.label : t(r.labelKey);
+          return (
+            <div key={r.key}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
+                <TypeIcon size={15} color={r.full ? COLORS.rust : COLORS.brassDark} />
+                {isAdmin && <span className="mono" style={{ color: COLORS.muted, fontWeight: 700 }}>{r.approved}/{r.needed}</span>}
+                <span style={{ fontWeight: 600, color: r.full ? COLORS.rust : COLORS.text, textDecoration: r.full ? "line-through" : "none" }}>
+                  {label}
+                </span>
+              </div>
+              {r.requirement && (
+                <div style={{ fontSize: 11.5, color: COLORS.muted, marginTop: 1, marginRight: 23 }}>{r.requirement}</div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+      {crew.dressCode && (
+        <div style={{ fontSize: 12.5, color: COLORS.muted }}>{t("dressCodeLabel")}: {crew.dressCode}</div>
+      )}
+      {isAdmin && FIcon && (
+        <div style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 11.5, color: COLORS.brassDark, marginTop: 4 }}>
+          <FIcon size={12} /> {t(FORMALITY_DEFS[crew.formality].labelKey)}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function EventsTab({ events, employees, activeEvent, setActiveEventId, onAddEvent, onRemoveEvent, onUpdateEvent, onAddRecord, onUpdateRecord, onRemoveRecord, isAdmin, session, rates, isFreelancer }) {
-  const [name, setName] = useState("");
-  const [date, setDate] = useState(todayISO());
+  const { t, lang } = useLang();
+  const locale = lang === "en" ? "en-US" : "he-IL";
   const [editingEvent, setEditingEvent] = useState(false);
-  const [editName, setEditName] = useState("");
-  const [editDetails, setEditDetails] = useState("");
   const [onlyMine, setOnlyMine] = useState(false);
-  const [historyOpen, setHistoryOpen] = useState(false);
+  // Tracks months whose collapse state has been explicitly flipped by the
+  // user, away from the default (current/future months start expanded,
+  // past months start collapsed) - so newly-appearing months always get the
+  // right default without needing any upfront initialization.
+  const [toggledMonths, setToggledMonths] = useState(() => new Set());
   const myEmployee = employees.find((e) => e.id === session.employeeId) || null;
 
   useEffect(() => {
     setEditingEvent(false);
   }, [activeEvent?.id]);
 
-  const startEditEvent = () => {
-    setEditName(activeEvent.name);
-    setEditDetails(activeEvent.details || "");
-    setEditingEvent(true);
-  };
-
-  const saveEditEvent = () => {
-    if (!editName.trim()) return;
-    onUpdateEvent(activeEvent.id, { name: editName.trim(), details: editDetails });
-    setEditingEvent(false);
-  };
-
-  // Ordering the events pane: the current month AND any future months are
-  // shown by default (so upcoming/planned events are never hidden), with
-  // only genuinely PAST months tucked under a collapsed "event history"
-  // section - so the list doesn't grow unbounded as more events pile up.
   const currentMonth = monthKey(todayISO());
+  const isMonthExpandedByDefault = (mKey) => mKey >= currentMonth;
+  const isMonthExpanded = (mKey) => {
+    const byDefault = isMonthExpandedByDefault(mKey);
+    return toggledMonths.has(mKey) ? !byDefault : byDefault;
+  };
+  const toggleMonth = (mKey) => {
+    setToggledMonths((prev) => {
+      const next = new Set(prev);
+      if (next.has(mKey)) next.delete(mKey);
+      else next.add(mKey);
+      return next;
+    });
+  };
+
   const scopedEvents = onlyMine && session.employeeId
     ? events.filter((ev) => ev.records.some((r) => r.employeeId === session.employeeId))
     : events;
-  const sortByDateDesc = (list) => [...list].sort((a, b) => (b.date || "").localeCompare(a.date || ""));
-  const upcomingEvents = sortByDateDesc(scopedEvents.filter((ev) => monthKey(ev.date) >= currentMonth));
-  const historyEvents = sortByDateDesc(scopedEvents.filter((ev) => monthKey(ev.date) < currentMonth));
+  const sortedEvents = [...scopedEvents].sort((a, b) => (b.date || "").localeCompare(a.date || ""));
+  const groupedEvents = groupByMonth(sortedEvents);
 
   return (
     <div>
@@ -1979,129 +2543,113 @@ function EventsTab({ events, employees, activeEvent, setActiveEventId, onAddEven
       {!isAdmin && isFreelancer && <FreelancerReminderBanner />}
       <div className="events-grid">
       <div>
-        {isAdmin && (
-          <Card style={{ marginBottom: 14 }}>
-            <div className="title-font" style={{ fontSize: 16, marginBottom: 10 }}>אירוע חדש</div>
-            <input
-              placeholder="שם האירוע"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              style={{ width: "100%", padding: "8px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7, marginBottom: 8, boxSizing: "border-box" }}
-            />
-            <input
-              type="date"
-              value={date}
-              onChange={(e) => setDate(e.target.value)}
-              style={{ width: "100%", padding: "8px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7, marginBottom: 10, boxSizing: "border-box" }}
-            />
-            <Btn
-              variant="brass"
-              style={{ width: "100%", justifyContent: "center" }}
-              onClick={() => {
-                if (!name.trim()) return;
-                onAddEvent(name.trim(), date);
-                setName("");
-              }}
-            >
-              <Plus size={15} /> צור אירוע
-            </Btn>
-          </Card>
-        )}
-
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           {!isAdmin && (
             <label style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 12.5, color: COLORS.muted, cursor: "pointer", userSelect: "none" }}>
               <input type="checkbox" checked={onlyMine} onChange={(e) => setOnlyMine(e.target.checked)} style={{ cursor: "pointer" }} />
-              הצג רק אירועים שהצטרפתי אליהם
+              {t("showOnlyMyEvents")}
             </label>
           )}
 
-          <div style={{ fontWeight: 700, fontSize: 11.5, color: COLORS.muted, marginTop: 4 }}>
-            אירועים קרובים
-          </div>
-          {upcomingEvents.length === 0 ? (
+          {groupedEvents.length === 0 ? (
             <div style={{ fontSize: 12.5, color: COLORS.muted, padding: "4px 2px" }}>
-              אין אירועים קרובים{onlyMine ? " שהצטרפת אליהם" : ""}.
+              {t("noUpcomingEvents")}{onlyMine ? t("joinedSuffix") : ""}.
             </div>
           ) : (
-            groupByMonth(upcomingEvents).map(([mKey, evs]) => (
-              <div key={mKey}>
-                <div className="mono" style={{ fontSize: 10.5, color: COLORS.muted, margin: "8px 2px 4px" }}>
-                  {monthLabel(mKey)}
+            groupedEvents.map(([mKey, evs]) => {
+              const expanded = isMonthExpanded(mKey);
+              return (
+                <div key={mKey}>
+                  <button
+                    onClick={() => toggleMonth(mKey)}
+                    style={{ display: "flex", alignItems: "center", gap: 6, width: "100%", background: "none", border: "none", padding: "6px 2px", cursor: "pointer", color: COLORS.text, fontWeight: 700, fontSize: 12 }}
+                  >
+                    {expanded ? <ChevronUp size={13} color={COLORS.muted} /> : <ChevronDown size={13} color={COLORS.muted} />}
+                    <span className="mono" style={{ fontSize: 11 }}>{monthLabel(mKey, locale)}</span>
+                    <span className="mono" style={{ fontSize: 10.5, color: COLORS.muted }}>({evs.length})</span>
+                  </button>
+                  {expanded && (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 4, marginBottom: 6 }}>
+                      {evs.map((ev) => (
+                        <EventListItem key={ev.id} ev={ev} active={activeEvent?.id === ev.id} isAdmin={isAdmin} onClick={() => setActiveEventId(ev.id)} />
+                      ))}
+                    </div>
+                  )}
                 </div>
-                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                  {evs.map((ev) => (
-                    <EventListItem key={ev.id} ev={ev} active={activeEvent?.id === ev.id} isAdmin={isAdmin} onClick={() => setActiveEventId(ev.id)} />
-                  ))}
-                </div>
-              </div>
-            ))
-          )}
-
-          {historyEvents.length > 0 && (
-            <div style={{ marginTop: 10 }}>
-              <button
-                onClick={() => setHistoryOpen((o) => !o)}
-                style={{ display: "flex", alignItems: "center", gap: 6, width: "100%", background: "none", border: "none", padding: "6px 2px", cursor: "pointer", color: COLORS.text, fontWeight: 700, fontSize: 12.5 }}
-              >
-                {historyOpen ? <ChevronUp size={14} color={COLORS.muted} /> : <ChevronDown size={14} color={COLORS.muted} />}
-                היסטוריית אירועים ({historyEvents.length})
-              </button>
-              {historyOpen && (
-                <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 6 }}>
-                  {historyEvents.map((ev) => (
-                    <EventListItem key={ev.id} ev={ev} active={activeEvent?.id === ev.id} isAdmin={isAdmin} onClick={() => setActiveEventId(ev.id)} />
-                  ))}
-                </div>
-              )}
-            </div>
+              );
+            })
           )}
         </div>
       </div>
 
       <div>
         {!activeEvent ? (
-          <EmptyState text="בחרי אירוע מהרשימה." />
+          <EmptyState text={t("selectEventFromList")} />
         ) : (
           <Card className="punch-card">
             {editingEvent ? (
               <div style={{ marginBottom: 14, borderBottom: `1px dashed ${COLORS.border}`, paddingBottom: 12 }}>
-                <input
-                  value={editName}
-                  onChange={(e) => setEditName(e.target.value)}
-                  style={{ width: "100%", padding: "8px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7, marginBottom: 8, boxSizing: "border-box", fontWeight: 700 }}
+                <div className="title-font" style={{ fontSize: 16, marginBottom: 10 }}>{t("editEventTitle")}</div>
+                <EventForm
+                  initialEvent={activeEvent}
+                  submitLabel={t("saveEventChanges")}
+                  onSubmit={(patch) => {
+                    onUpdateEvent(activeEvent.id, patch);
+                    setEditingEvent(false);
+                  }}
                 />
-                <textarea
-                  value={editDetails}
-                  onChange={(e) => setEditDetails(e.target.value)}
-                  placeholder="פרטים נוספים על האירוע (מיקום, הערות וכו')"
-                  rows={3}
-                  style={{ width: "100%", padding: "8px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7, marginBottom: 8, boxSizing: "border-box", fontFamily: "inherit", resize: "vertical" }}
-                />
-                <div style={{ display: "flex", gap: 6 }}>
-                  <Btn small variant="green" onClick={saveEditEvent}><Check size={13} /> שמירה</Btn>
-                  <Btn small variant="ghost" onClick={() => setEditingEvent(false)}><X size={13} /> ביטול</Btn>
-                </div>
+                <Btn variant="ghost" style={{ width: "100%", justifyContent: "center", marginTop: 8 }} onClick={() => setEditingEvent(false)}>
+                  <X size={13} /> {t("cancel")}
+                </Btn>
               </div>
             ) : (
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 14, borderBottom: `1px dashed ${COLORS.border}`, paddingBottom: 12 }}>
                 <div>
                   <div className="title-font" style={{ fontSize: 18 }}>{activeEvent.name}</div>
-                  <div className="mono" style={{ fontSize: 12, color: COLORS.muted }}>{fmtDate(activeEvent.date)}</div>
+                  <div className="mono" style={{ fontSize: 12, color: COLORS.muted }}>
+                    {fmtDate(activeEvent.date, locale)}{activeEvent.time ? ` · ${activeEvent.time}` : ""}{activeEvent.endTime ? `–${activeEvent.endTime}` : ""}
+                  </div>
+                  {activeEvent.location && (
+                    <div style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 12.5, color: COLORS.muted, marginTop: 4 }}>
+                      <MapPin size={13} /> {activeEvent.location}
+                    </div>
+                  )}
                   {activeEvent.details && <div style={{ fontSize: 13, color: COLORS.text, marginTop: 6, whiteSpace: "pre-wrap" }}>{activeEvent.details}</div>}
+                  {activeEvent.construction && (
+                    <div style={{ marginTop: 8, background: COLORS.paperDeep, border: `1px solid ${COLORS.border}`, borderRadius: 7, padding: "8px 10px", fontSize: 12.5, maxWidth: 420 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 5, fontWeight: 700, color: COLORS.brassDark, marginBottom: 3 }}>
+                        <Wrench size={13} /> {t("constructionSectionTitle")}
+                      </div>
+                      <div className="mono" style={{ fontSize: 11.5, color: COLORS.muted }}>
+                        {fmtDate(activeEvent.construction.date, locale)}{activeEvent.construction.time ? ` · ${activeEvent.construction.time}` : ""}{activeEvent.construction.endTime ? `–${activeEvent.construction.endTime}` : ""}
+                      </div>
+                      {activeEvent.construction.description && (
+                        <div style={{ color: COLORS.text, marginTop: 4, whiteSpace: "pre-wrap" }}>{activeEvent.construction.description}</div>
+                      )}
+                    </div>
+                  )}
+                  {isAdmin && activeEvent.adminComments && (
+                    <div style={{ marginTop: 8, background: COLORS.warnBg, border: `1px solid ${COLORS.warnBorder}`, borderRadius: 7, padding: "8px 10px", fontSize: 12.5, maxWidth: 420 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 5, fontWeight: 700, color: COLORS.warnBorder, marginBottom: 3 }}>
+                        <MessageSquare size={13} /> {t("adminCommentsLabel")}
+                      </div>
+                      <div style={{ whiteSpace: "pre-wrap", color: COLORS.text }}>{activeEvent.adminComments}</div>
+                    </div>
+                  )}
+                  <CrewSummary event={activeEvent} isAdmin={isAdmin} />
                 </div>
                 {isAdmin && (
                   <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
-                    <Btn small variant="ghost" onClick={startEditEvent}><Pencil size={13} /></Btn>
+                    <Btn small variant="ghost" onClick={() => setEditingEvent(true)} title={t("editEventDetails")}><Pencil size={13} /></Btn>
                     <Btn small variant="danger" onClick={() => onRemoveEvent(activeEvent.id)}>
-                      <Trash2 size={13} /> מחק אירוע
+                      <Trash2 size={13} /> {t("deleteEvent")}
                     </Btn>
                   </div>
                 )}
               </div>
             )}
 
-            {myEmployee && (
+            {!editingEvent && myEmployee && (
               <QuickClock
                 event={activeEvent}
                 employee={myEmployee}
@@ -2111,13 +2659,14 @@ function EventsTab({ events, employees, activeEvent, setActiveEventId, onAddEven
               />
             )}
 
-            {!isAdmin && <ParticipantsList event={activeEvent} employees={employees} />}
+            {!editingEvent && !isAdmin && <ParticipantsList event={activeEvent} employees={employees} />}
 
-            {isAdmin && (
+            {!editingEvent && isAdmin && (
               <>
                 <PendingJoinRequests
                   records={activeEvent.records.filter((r) => r.status === "pending")}
                   employees={employees}
+                  event={activeEvent}
                   onApprove={(recId) => onUpdateRecord(activeEvent.id, recId, { status: "approved" })}
                   onReject={(recId) => onRemoveRecord(activeEvent.id, recId)}
                 />
@@ -2131,18 +2680,32 @@ function EventsTab({ events, employees, activeEvent, setActiveEventId, onAddEven
                 </div>
 
                 {activeEvent.records.filter((r) => r.status !== "pending").length === 0 ? (
-                  <EmptyState text="אין עדיין עובדים מאושרים באירוע זה." />
+                  <EmptyState text={t("noApprovedWorkersYet")} />
                 ) : (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                    {activeEvent.records.filter((r) => r.status !== "pending").map((rec) => (
-                      <RecordRow
-                        key={rec.id}
-                        rec={rec}
-                        employee={employees.find((e) => e.id === rec.employeeId)}
-                        rate={rates?.[rec.employeeId]}
-                        onUpdate={(patch) => onUpdateRecord(activeEvent.id, rec.id, patch)}
-                        onRemove={() => onRemoveRecord(activeEvent.id, rec.id)}
-                      />
+                  <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+                    {groupApprovedRecordsByRole(activeEvent).map((group) => (
+                      <div key={group.key}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 8 }}>
+                          <group.icon size={15} color={COLORS.brassDark} />
+                          <span className="title-font" style={{ fontWeight: 700, fontSize: 13.5 }}>
+                            {group.labelKey ? t(group.labelKey) : group.label}
+                          </span>
+                          <span className="mono" style={{ fontSize: 11, color: COLORS.muted }}>({group.records.length})</span>
+                        </div>
+                        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                          {group.records.map((rec) => (
+                            <RecordRow
+                              key={rec.id}
+                              rec={rec}
+                              employee={employees.find((e) => e.id === rec.employeeId)}
+                              rate={rates?.[rec.employeeId]}
+                              eventStartTime={rec.context === "construction" ? activeEvent.construction?.time : activeEvent.time}
+                              onUpdate={(patch) => onUpdateRecord(activeEvent.id, rec.id, patch)}
+                              onRemove={() => onRemoveRecord(activeEvent.id, rec.id)}
+                            />
+                          ))}
+                        </div>
+                      </div>
                     ))}
                   </div>
                 )}
@@ -2160,6 +2723,8 @@ function EventsTab({ events, employees, activeEvent, setActiveEventId, onAddEven
 // collapsible history list below it). Shows a small badge with the pending
 // join-request count so an admin notices without opening the event.
 function EventListItem({ ev, active, onClick, isAdmin }) {
+  const { t, lang } = useLang();
+  const locale = lang === "en" ? "en-US" : "he-IL";
   const pendingCount = ev.records.filter((r) => r.status === "pending").length;
   const approvedCount = ev.records.filter((r) => r.status !== "pending").length;
   return (
@@ -2177,12 +2742,12 @@ function EventListItem({ ev, active, onClick, isAdmin }) {
         <div style={{ fontWeight: 700, fontSize: 13.5 }}>{ev.name}</div>
         {isAdmin && pendingCount > 0 && (
           <span className="mono" style={{ fontSize: 10, background: COLORS.brass, color: "#fff", borderRadius: 20, padding: "2px 7px", flexShrink: 0 }}>
-            {pendingCount} ממתינים
+            {pendingCount}{t("pendingCountSuffix")}
           </span>
         )}
       </div>
       <div className="mono" style={{ fontSize: 11.5, opacity: 0.75 }}>
-        {fmtDate(ev.date)} · {approvedCount} עובדים
+        {fmtDate(ev.date, locale)} · {approvedCount}{t("workersCountSuffix")}
       </div>
     </div>
   );
@@ -2191,22 +2756,51 @@ function EventListItem({ ev, active, onClick, isAdmin }) {
 // Admin-only panel shown on an event's detail pane: workers who clicked
 // "request to join" are held here, pending explicit approval, before they're
 // allowed to clock in/out or appear in the normal roster/summary.
-function PendingJoinRequests({ records, employees, onApprove, onReject }) {
+// Resolves what a pending record is actually requesting to join as, so an
+// admin can see it before approving: the construction phase, one of the
+// event's fixed crew roles, or a named custom role. Returns null if there's
+// nothing to show (e.g. the event has no crew configured at all).
+function resolveRecordRoleInfo(rec, event, t) {
+  if (rec.context === "construction") {
+    return { icon: Wrench, label: t("constructionLabel") };
+  }
+  if (rec.role) {
+    if (CREW_TYPE_ORDER.includes(rec.role) && CREW_TYPE_DEFS[rec.role]) {
+      return { icon: CREW_TYPE_DEFS[rec.role].icon, label: t(CREW_TYPE_DEFS[rec.role].labelKey) };
+    }
+    const custom = event?.crew?.customRoles?.find((r) => r.id === rec.role);
+    if (custom) {
+      return { icon: CREW_TYPE_DEFS.custom.icon, label: custom.label };
+    }
+  }
+  return null;
+}
+
+function PendingJoinRequests({ records, employees, event, onApprove, onReject }) {
+  const { t } = useLang();
   if (!records.length) return null;
   return (
     <div style={{ background: COLORS.warnBg, border: `1px solid ${COLORS.warnBorder}`, borderRadius: 9, padding: "12px 14px", marginBottom: 16 }}>
       <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 13, marginBottom: 10, color: COLORS.warnBorder }}>
-        <Hourglass size={14} /> בקשות הצטרפות ממתינות לאישור ({records.length})
+        <Hourglass size={14} /> {t("pendingApprovalTitle")} ({records.length})
       </div>
       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
         {records.map((rec) => {
           const emp = employees.find((e) => e.id === rec.employeeId);
+          const roleInfo = resolveRecordRoleInfo(rec, event, t);
           return (
             <div key={rec.id} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", background: "#fff", border: `1px solid ${COLORS.border}`, borderRadius: 7, padding: "8px 12px" }}>
-              <span style={{ fontWeight: 700, fontSize: 13.5 }}>{emp?.name || "עובד"}</span>
+              <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                <span style={{ fontWeight: 700, fontSize: 13.5 }}>{emp?.name || t("removedWorker")}</span>
+                {roleInfo && (
+                  <span className="mono" style={{ fontSize: 11, color: COLORS.brassDark, display: "flex", alignItems: "center", gap: 4 }}>
+                    <roleInfo.icon size={11} /> {roleInfo.label}
+                  </span>
+                )}
+              </div>
               <div style={{ display: "flex", gap: 6 }}>
-                <Btn small variant="green" onClick={() => onApprove(rec.id)}><Check size={13} /> אישור</Btn>
-                <Btn small variant="danger" onClick={() => onReject(rec.id)}><X size={13} /> דחייה</Btn>
+                <Btn small variant="green" onClick={() => onApprove(rec.id)}><Check size={13} /> {t("approve")}</Btn>
+                <Btn small variant="danger" onClick={() => onReject(rec.id)}><X size={13} /> {t("reject")}</Btn>
               </div>
             </div>
           );
@@ -2217,6 +2811,7 @@ function PendingJoinRequests({ records, employees, onApprove, onReject }) {
 }
 
 function TaxReminderBanner() {
+  const { t } = useLang();
   return (
     <div
       style={{
@@ -2232,10 +2827,10 @@ function TaxReminderBanner() {
       }}
     >
       <div style={{ fontWeight: 700, marginBottom: 4 }}>
-        חשוב! לוודא שמילאתם 101
+        {t("form101ReminderTitle")}
       </div>
       <div>
-        לסמן שאתם עובד יומי ושאין לכם עבודה נוספת או לשלוח את תיאום המס שלכם על מנת להוציא לכם תלוש (עדי 0543466626)
+        {t("form101ReminderBody")}
       </div>
       <a
         href="https://tpz.link/zy46h"
@@ -2253,6 +2848,7 @@ function TaxReminderBanner() {
 // admin) - a separate reminder from the 101 banner above, since freelancers
 // submit invoices/receipts instead of a 101 form.
 function FreelancerReminderBanner() {
+  const { t } = useLang();
   return (
     <div
       style={{
@@ -2268,10 +2864,10 @@ function FreelancerReminderBanner() {
       }}
     >
       <div style={{ fontWeight: 700, marginBottom: 4, color: COLORS.green }}>
-        תזכורת לעצמאים
+        {t("freelancerReminderTitle")}
       </div>
       <div>
-        נא לשלוח חשבונית/קבלה למייל <b>madgal.spirits@gmail.com</b>
+        {t("freelancerReminderBody")} <b>madgal.spirits@gmail.com</b>
       </div>
     </div>
   );
@@ -2282,6 +2878,7 @@ function FreelancerReminderBanner() {
 // matching names to click - replacing the old plain <select> which had no
 // way to search a long roster. Workers already on the event are excluded.
 function EmployeeSearchAdd({ employees, existingIds, onAdd }) {
+  const { t } = useLang();
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
   const [highlight, setHighlight] = useState(0);
@@ -2322,7 +2919,7 @@ function EmployeeSearchAdd({ employees, existingIds, onAdd }) {
             else if (e.key === "Enter") { e.preventDefault(); if (filtered[highlight]) pick(filtered[highlight].id); }
             else if (e.key === "Escape") { setOpen(false); }
           }}
-          placeholder="חיפוש עובד להוספה לאירוע…"
+          placeholder={t("searchWorkerToAdd")}
           style={{ width: "100%", padding: "8px 32px 8px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7, boxSizing: "border-box" }}
         />
       </div>
@@ -2336,7 +2933,7 @@ function EmployeeSearchAdd({ employees, existingIds, onAdd }) {
         >
           {filtered.length === 0 ? (
             <div style={{ padding: "10px 12px", fontSize: 13, color: COLORS.muted }}>
-              {available.length === 0 ? "כל העובדים כבר באירוע" : "לא נמצאו עובדים תואמים"}
+              {available.length === 0 ? t("allWorkersAlready") : t("noMatchingWorkers")}
             </div>
           ) : (
             filtered.map((e, i) => (
@@ -2362,84 +2959,174 @@ function EmployeeSearchAdd({ employees, existingIds, onAdd }) {
 }
 
 function QuickClock({ event, employee, onAddRecord, onUpdateRecord, onRemoveRecord }) {
-  const myRecord = event.records.find((r) => r.employeeId === employee.id) || null;
+  const { t } = useLang();
+  const myEventRecord = event.records.find((r) => r.employeeId === employee.id && (r.context || "event") === "event") || null;
+  const hasConstruction = !!event.construction;
+  const myConstructionRecord = hasConstruction
+    ? event.records.find((r) => r.employeeId === employee.id && r.context === "construction") || null
+    : null;
 
-  if (!myRecord) {
-    return (
-      <div style={{ background: COLORS.paperDeep, border: `1px solid ${COLORS.border}`, borderRadius: 9, padding: "14px 16px", marginBottom: 16, display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
-        <div>
-          <div style={{ fontWeight: 700, fontSize: 14 }}>שלום {employee.name} 👋</div>
-          <div className="mono" style={{ fontSize: 12, color: COLORS.muted }}>עדיין לא הצטרפת לאירוע זה</div>
+  return (
+    <div style={{ marginBottom: 16 }}>
+      <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 8 }}>{t("helloWave", { name: employee.name })}</div>
+      <PartClockSection
+        label={t("eventLabel")}
+        icon={CalendarDays}
+        event={event}
+        employee={employee}
+        contextKey="event"
+        record={myEventRecord}
+        onAddRecord={onAddRecord}
+        onUpdateRecord={onUpdateRecord}
+        onRemoveRecord={onRemoveRecord}
+      />
+      {hasConstruction && (
+        <div style={{ marginTop: 10 }}>
+          <PartClockSection
+            label={t("constructionLabel")}
+            icon={Wrench}
+            event={event}
+            employee={employee}
+            contextKey="construction"
+            record={myConstructionRecord}
+            onAddRecord={onAddRecord}
+            onUpdateRecord={onUpdateRecord}
+            onRemoveRecord={onRemoveRecord}
+          />
         </div>
-        <Btn variant="green" onClick={() => onAddRecord(event.id, employee.id, false, "pending")}>
-          <LogIn size={15} /> בקשת הצטרפות לאירוע
-        </Btn>
+      )}
+    </div>
+  );
+}
+
+function PartClockSection({ label, icon: SectionIcon, event, employee, contextKey, record, onAddRecord, onUpdateRecord, onRemoveRecord }) {
+  const { t } = useLang();
+  const isConstruction = contextKey === "construction";
+  const [choosingRole, setChoosingRole] = useState(false);
+  const [selectedRole, setSelectedRole] = useState("");
+
+  if (!record) {
+    const roles = isConstruction ? [] : getEventRoleAvailability(event);
+    const availableRoles = roles.filter((r) => !r.full);
+    const allFull = roles.length > 0 && availableRoles.length === 0;
+
+    const startJoin = () => {
+      if (isConstruction || roles.length === 0) {
+        // Construction has no roles to pick from; an event with no crew
+        // configured at all falls back to a direct join too.
+        onAddRecord(event.id, employee.id, false, "pending", null, contextKey);
+        return;
+      }
+      setChoosingRole(true);
+    };
+
+    const confirmJoin = () => {
+      if (!selectedRole) return;
+      onAddRecord(event.id, employee.id, false, "pending", selectedRole, contextKey);
+      setChoosingRole(false);
+      setSelectedRole("");
+    };
+
+    return (
+      <div style={{ background: COLORS.paperDeep, border: `1px solid ${COLORS.border}`, borderRadius: 9, padding: "12px 14px", display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <SectionIcon size={15} color={COLORS.brassDark} />
+          <div>
+            <div style={{ fontWeight: 700, fontSize: 13 }}>{label}</div>
+            <div className="mono" style={{ fontSize: 11.5, color: COLORS.muted }}>{t("notJoinedYet")}</div>
+          </div>
+        </div>
+        {choosingRole ? (
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <select
+              value={selectedRole}
+              onChange={(e) => setSelectedRole(e.target.value)}
+              style={{ padding: "7px 10px", border: `1px solid ${COLORS.border}`, borderRadius: 7 }}
+            >
+              <option value="">{t("selectRolePlaceholder")}</option>
+              {availableRoles.map((r) => (
+                <option key={r.key} value={r.key}>{r.isCustom ? r.label : t(r.labelKey)}</option>
+              ))}
+            </select>
+            <Btn small variant="green" onClick={confirmJoin}><Check size={13} /> {t("confirmJoinRequest")}</Btn>
+            <Btn small variant="ghost" onClick={() => { setChoosingRole(false); setSelectedRole(""); }}><X size={13} /> {t("cancel")}</Btn>
+          </div>
+        ) : allFull ? (
+          <span style={{ fontSize: 12, color: COLORS.rust, fontWeight: 700 }}>{t("allRolesFullMessage")}</span>
+        ) : (
+          <Btn small variant="green" onClick={startJoin}>
+            <LogIn size={13} /> {isConstruction ? t("joinConstructionButton") : t("requestToJoin")}
+          </Btn>
+        )}
       </div>
     );
   }
 
   // A request that hasn't been approved by an admin yet: no clock-in/out
   // controls at all, just a waiting state and a way to cancel the request.
-  if (myRecord.status === "pending") {
+  if (record.status === "pending") {
     return (
-      <div style={{ background: COLORS.warnBg, border: `1px solid ${COLORS.warnBorder}`, borderRadius: 9, padding: "14px 16px", marginBottom: 16, display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-          <Hourglass size={18} color={COLORS.warnBorder} />
+      <div style={{ background: COLORS.warnBg, border: `1px solid ${COLORS.warnBorder}`, borderRadius: 9, padding: "12px 14px", display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <Hourglass size={16} color={COLORS.warnBorder} />
           <div>
-            <div style={{ fontWeight: 700, fontSize: 14 }}>שלום {employee.name} 👋</div>
-            <div className="mono" style={{ fontSize: 12, color: COLORS.warnBorder }}>הבקשה שלך להצטרפות ממתינה לאישור מנהל</div>
+            <div style={{ fontWeight: 700, fontSize: 13 }}>{label}</div>
+            <div className="mono" style={{ fontSize: 11.5, color: COLORS.warnBorder }}>{t("pendingApprovalStatus")}</div>
           </div>
         </div>
         <button
-          onClick={() => onRemoveRecord(event.id, myRecord.id)}
-          style={{ fontSize: 12, color: COLORS.rust, background: "none", border: "none", textDecoration: "underline", cursor: "pointer" }}
+          onClick={() => onRemoveRecord(event.id, record.id)}
+          style={{ fontSize: 11.5, color: COLORS.rust, background: "none", border: "none", textDecoration: "underline", cursor: "pointer" }}
         >
-          ביטול הבקשה
+          {t("cancelRequest")}
         </button>
       </div>
     );
   }
 
-  const checkedIn = !!myRecord.checkIn;
-  const checkedOut = !!myRecord.checkOut;
+  const checkedIn = !!record.checkIn;
+  const checkedOut = !!record.checkOut;
 
   const statusText = checkedOut
-    ? `סיימת: ${recordHours(myRecord).toFixed(2)} שעות`
+    ? `${t("finishedHoursPrefix")} ${recordHours(record).toFixed(2)} ${t("hoursSuffix")}`
     : checkedIn
-    ? `רשומ/ה בכניסה מ־${myRecord.checkIn}`
-    : "הבקשה אושרה — עכשיו צריך לרשום כניסה";
+    ? `${t("checkedInFromPrefix")}${record.checkIn}`
+    : t("approvedNeedCheckIn");
   const statusColor = checkedOut ? COLORS.muted : checkedIn ? COLORS.green : COLORS.muted;
 
   return (
-    <div style={{ background: COLORS.paperDeep, border: `1px solid ${COLORS.border}`, borderRadius: 9, padding: "14px 16px", marginBottom: 16 }}>
-      <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", flexWrap: "wrap", gap: 10, marginBottom: 12 }}>
-        <div>
-          <div style={{ fontWeight: 700, fontSize: 14 }}>שלום {employee.name} 👋</div>
-          <div className="mono" style={{ fontSize: 12, color: statusColor }}>{statusText}</div>
+    <div style={{ background: COLORS.paperDeep, border: `1px solid ${COLORS.border}`, borderRadius: 9, padding: "12px 14px" }}>
+      <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", flexWrap: "wrap", gap: 10, marginBottom: 10 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <SectionIcon size={15} color={COLORS.brassDark} />
+          <div>
+            <div style={{ fontWeight: 700, fontSize: 13 }}>{label}</div>
+            <div className="mono" style={{ fontSize: 11.5, color: statusColor }}>{statusText}</div>
+          </div>
         </div>
         {!checkedIn && (
           <button
-            onClick={() => onRemoveRecord(event.id, myRecord.id)}
-            style={{ fontSize: 12, color: COLORS.rust, background: "none", border: "none", textDecoration: "underline", cursor: "pointer" }}
+            onClick={() => onRemoveRecord(event.id, record.id)}
+            style={{ fontSize: 11.5, color: COLORS.rust, background: "none", border: "none", textDecoration: "underline", cursor: "pointer" }}
           >
-            עזיבת האירוע
+            {t("leaveEvent")}
           </button>
         )}
       </div>
       <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
         <TimeButton
-          label="שעת כניסה"
-          time={myRecord.checkIn}
+          label={t("checkInLabel")}
+          time={record.checkIn}
           enabled={!checkedIn}
           color="green"
-          onClick={() => onUpdateRecord(event.id, myRecord.id, { checkIn: nowTimeStr() })}
+          onClick={() => onUpdateRecord(event.id, record.id, { checkIn: nowTimeStr() })}
         />
         <TimeButton
-          label="שעת יציאה"
-          time={myRecord.checkOut}
+          label={t("checkOutLabel")}
+          time={record.checkOut}
           enabled={checkedIn && !checkedOut}
           color="red"
-          onClick={() => onUpdateRecord(event.id, myRecord.id, { checkOut: nowTimeStr() })}
+          onClick={() => onUpdateRecord(event.id, record.id, { checkOut: nowTimeStr() })}
         />
       </div>
     </div>
@@ -2447,6 +3134,7 @@ function QuickClock({ event, employee, onAddRecord, onUpdateRecord, onRemoveReco
 }
 
 function TimeButton({ label, time, enabled, color, onClick }) {
+  const { t } = useLang();
   const activeStyle = color === "green"
     ? { background: COLORS.green, color: "#fff" }
     : { background: COLORS.rust, color: "#fff" };
@@ -2467,56 +3155,119 @@ function TimeButton({ label, time, enabled, color, onClick }) {
           ...(enabled ? activeStyle : disabledStyle),
         }}
       >
-        עכשיו
+        {t("now")}
       </button>
     </div>
   );
 }
 
 function ParticipantsList({ event, employees }) {
-  const joined = event.records.filter((r) => r.status !== "pending");
-  if (!joined.length) {
-    return <div style={{ fontSize: 12.5, color: COLORS.muted, marginBottom: 16 }}>עדיין אין עובדים שהצטרפו לאירוע זה.</div>;
+  const { t } = useLang();
+  const allJoined = event.records.filter((r) => r.status !== "pending");
+  const eventJoined = allJoined.filter((r) => (r.context || "event") === "event");
+  const constructionJoined = allJoined.filter((r) => r.context === "construction");
+
+  if (!allJoined.length) {
+    return <div style={{ fontSize: 12.5, color: COLORS.muted, marginBottom: 16 }}>{t("noWorkersJoinedYet")}</div>;
   }
+
+  const renderChips = (records, defaultTime) => (
+    <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+      {records.map((r) => {
+        const emp = employees.find((e) => e.id === r.employeeId);
+        const arrival = r.arrivalTime || defaultTime;
+        return (
+          <span key={r.id} style={{ background: "#fff", border: `1px solid ${COLORS.border}`, borderRadius: 20, padding: "6px 14px", fontSize: 13, fontWeight: 600, display: "inline-flex", alignItems: "center", gap: 6 }}>
+            {emp?.name || t("removedWorker")}
+            {arrival && (
+              <span className="mono" style={{ fontSize: 11.5, fontWeight: 700, color: COLORS.brassDark, display: "inline-flex", alignItems: "center", gap: 3 }}>
+                <Clock size={11} /> {arrival}
+              </span>
+            )}
+          </span>
+        );
+      })}
+    </div>
+  );
+
   return (
     <div style={{ marginBottom: 16 }}>
-      <div style={{ fontWeight: 700, fontSize: 12.5, color: COLORS.muted, marginBottom: 8 }}>עובדים שהצטרפו לאירוע</div>
-      <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-        {joined.map((r) => {
-          const emp = employees.find((e) => e.id === r.employeeId);
-          return (
-            <span key={r.id} style={{ background: "#fff", border: `1px solid ${COLORS.border}`, borderRadius: 20, padding: "6px 14px", fontSize: 13, fontWeight: 600 }}>
-              {emp?.name || "עובד שהוסר"}
-            </span>
-          );
-        })}
-      </div>
+      {eventJoined.length > 0 && (
+        <div style={{ marginBottom: constructionJoined.length ? 14 : 0 }}>
+          <div style={{ fontWeight: 700, fontSize: 12.5, color: COLORS.muted, marginBottom: 8 }}>{t("workersJoined")}</div>
+          {renderChips(eventJoined, event.time)}
+        </div>
+      )}
+      {constructionJoined.length > 0 && (
+        <div>
+          <div style={{ display: "flex", alignItems: "center", gap: 5, fontWeight: 700, fontSize: 12.5, color: COLORS.muted, marginBottom: 8 }}>
+            <Wrench size={13} /> {t("constructionWorkersGroup")}
+          </div>
+          {renderChips(constructionJoined, event.construction?.time)}
+        </div>
+      )}
     </div>
   );
 }
 
-function RecordRow({ rec, employee, rate, onUpdate, onRemove }) {
+function RecordRow({ rec, employee, rate, eventStartTime, onUpdate, onRemove }) {
+  const { t } = useLang();
+  const [expanded, setExpanded] = useState(false);
   const [manualMode, setManualMode] = useState(rec.manualHours != null);
   const hours = recordHours(rec);
   const isGlobal = rec.payMode === "global";
   const { hours: payHours, pay, effRate } = recordPay(rec, rate);
+  const arrivalValue = rec.arrivalTime ?? eventStartTime ?? "";
+  const isOverridden = rec.arrivalTime != null && rec.arrivalTime !== "";
 
   return (
     <div style={{ border: `1px solid ${COLORS.border}`, borderRadius: 8, padding: "10px 12px" }}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
-        <div style={{ fontWeight: 700, fontSize: 14 }}>{employee?.name || "עובד שהוסר"}</div>
+      <div
+        className="hoverable"
+        style={{ display: "flex", justifyContent: "space-between", alignItems: "center", cursor: "pointer", borderRadius: 6 }}
+        onClick={() => setExpanded((e) => !e)}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          {expanded ? <ChevronUp size={14} color={COLORS.muted} /> : <ChevronDown size={14} color={COLORS.muted} />}
+          <div style={{ fontWeight: 700, fontSize: 14 }}>{employee?.name || t("removedWorker")}</div>
+        </div>
         <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
           <div className="mono" style={{ fontSize: 13, fontWeight: 700, color: COLORS.brassDark }}>
-            {hours ? `${hours.toFixed(2)} שעות` : "—"}
+            {hours ? `${hours.toFixed(2)} ${t("hoursSuffix")}` : "—"}
           </div>
-          <Btn small variant="danger" onClick={onRemove}><Trash2 size={12} /></Btn>
+          {pay > 0 && (
+            <div className="mono" style={{ fontSize: 12.5, fontWeight: 700, color: COLORS.green }}>₪{pay.toFixed(0)}</div>
+          )}
+          <Btn small variant="danger" onClick={(e) => { e.stopPropagation(); onRemove(); }}><Trash2 size={12} /></Btn>
         </div>
+      </div>
+
+      {expanded && (
+      <div style={{ marginTop: 10, paddingTop: 10, borderTop: `1px dashed ${COLORS.border}` }} onClick={(e) => e.stopPropagation()}>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10, flexWrap: "wrap" }}>
+        <span style={{ fontSize: 11.5, color: COLORS.muted, display: "flex", alignItems: "center", gap: 3 }}><Clock size={12} /> {t("arrivalTimeLabel")}</span>
+        <input
+          type="time"
+          value={arrivalValue}
+          onChange={(e) => onUpdate({ arrivalTime: e.target.value })}
+          style={{ padding: "5px 7px", border: `1px solid ${COLORS.border}`, borderRadius: 6, width: 100 }}
+        />
+        {isOverridden ? (
+          <button
+            onClick={() => onUpdate({ arrivalTime: null })}
+            style={{ fontSize: 11, color: COLORS.muted, background: "none", border: "none", textDecoration: "underline", cursor: "pointer" }}
+          >
+            {t("arrivalTimeReset")}
+          </button>
+        ) : (
+          <span style={{ fontSize: 10.5, color: COLORS.muted }}>{t("arrivalTimeDefaultHint")}</span>
+        )}
       </div>
 
       {!manualMode ? (
         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
           <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-            <span style={{ fontSize: 11.5, color: COLORS.muted }}>כניסה</span>
+            <span style={{ fontSize: 11.5, color: COLORS.muted }}>{t("checkInLabelShort")}</span>
             <input
               type="time"
               value={rec.checkIn || ""}
@@ -2524,11 +3275,11 @@ function RecordRow({ rec, employee, rate, onUpdate, onRemove }) {
               style={{ padding: "5px 7px", border: `1px solid ${COLORS.border}`, borderRadius: 6, width: 100 }}
             />
             {!rec.checkIn && (
-              <Btn small variant="green" onClick={() => onUpdate({ checkIn: nowTimeStr() })}><LogIn size={11} /> עכשיו</Btn>
+              <Btn small variant="green" onClick={() => onUpdate({ checkIn: nowTimeStr() })}><LogIn size={11} /> {t("now")}</Btn>
             )}
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-            <span style={{ fontSize: 11.5, color: COLORS.muted }}>יציאה</span>
+            <span style={{ fontSize: 11.5, color: COLORS.muted }}>{t("checkOutLabelShort")}</span>
             <input
               type="time"
               value={rec.checkOut || ""}
@@ -2536,19 +3287,19 @@ function RecordRow({ rec, employee, rate, onUpdate, onRemove }) {
               style={{ padding: "5px 7px", border: `1px solid ${COLORS.border}`, borderRadius: 6, width: 100 }}
             />
             {!rec.checkOut && (
-              <Btn small variant="ghost" onClick={() => onUpdate({ checkOut: nowTimeStr() })}><LogOut size={11} /> עכשיו</Btn>
+              <Btn small variant="ghost" onClick={() => onUpdate({ checkOut: nowTimeStr() })}><LogOut size={11} /> {t("now")}</Btn>
             )}
           </div>
           <button
             onClick={() => { setManualMode(true); onUpdate({ manualHours: hours || "" }); }}
             style={{ fontSize: 11.5, color: COLORS.muted, background: "none", border: "none", textDecoration: "underline", cursor: "pointer" }}
           >
-            הזנת שעות ידנית
+            {t("manualHoursEntry")}
           </button>
         </div>
       ) : (
         <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-          <span style={{ fontSize: 11.5, color: COLORS.muted }}>סה"כ שעות</span>
+          <span style={{ fontSize: 11.5, color: COLORS.muted }}>{t("totalHoursLabel")}</span>
           <input
             type="number"
             step="0.25"
@@ -2560,47 +3311,50 @@ function RecordRow({ rec, employee, rate, onUpdate, onRemove }) {
             onClick={() => { setManualMode(false); onUpdate({ manualHours: null }); }}
             style={{ fontSize: 11.5, color: COLORS.muted, background: "none", border: "none", textDecoration: "underline", cursor: "pointer" }}
           >
-            חזרה לשעון כניסה/יציאה
+            {t("backToClock")}
           </button>
         </div>
       )}
 
       <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 10, paddingTop: 10, borderTop: `1px dashed ${COLORS.border}`, flexWrap: "wrap" }}>
-        <span style={{ fontSize: 11.5, color: COLORS.muted }}>אופן תשלום:</span>
-        <Btn small variant={!isGlobal ? "green" : "ghost"} onClick={() => onUpdate({ payMode: "hourly" })}>לפי שעה</Btn>
-        <Btn small variant={isGlobal ? "green" : "ghost"} onClick={() => onUpdate({ payMode: "global" })}>סכום גלובלי</Btn>
+        <span style={{ fontSize: 11.5, color: COLORS.muted }}>{t("payModeLabel")}</span>
+        <Btn small variant={!isGlobal ? "green" : "ghost"} onClick={() => onUpdate({ payMode: "hourly" })}>{t("payHourly")}</Btn>
+        <Btn small variant={isGlobal ? "green" : "ghost"} onClick={() => onUpdate({ payMode: "global" })}>{t("payGlobal")}</Btn>
         {isGlobal ? (
           <input
             type="number"
             value={rec.globalAmount ?? ""}
             onChange={(e) => onUpdate({ globalAmount: e.target.value })}
-            placeholder="סכום ב-₪"
+            placeholder={t("amountPlaceholder")}
             style={{ width: 90, padding: "5px 7px", border: `1px solid ${COLORS.border}`, borderRadius: 6 }}
           />
         ) : (
           <>
-            <span style={{ fontSize: 11.5, color: COLORS.muted }}>תעריף לאירוע זה:</span>
+            <span style={{ fontSize: 11.5, color: COLORS.muted }}>{t("rateForThisEvent")}</span>
             <input
               type="number"
               value={rec.hourlyRate ?? ""}
               onChange={(e) => onUpdate({ hourlyRate: e.target.value === "" ? null : e.target.value })}
-              placeholder={rate ? String(rate) : "ללא תעריף"}
+              placeholder={rate ? String(rate) : t("noRate")}
               style={{ width: 80, padding: "5px 7px", border: `1px solid ${COLORS.border}`, borderRadius: 6 }}
             />
-            <span style={{ fontSize: 10.5, color: COLORS.muted }}>(עדכון לאירוע זה בלבד, לא משנה את ברירת המחדל לעתיד)</span>
+            <span style={{ fontSize: 10.5, color: COLORS.muted }}>{t("rateOverrideHint")}</span>
           </>
         )}
         {pay > 0 && (
           <span className="mono" style={{ fontSize: 12, color: COLORS.green, fontWeight: 700 }}>
-            לתשלום: ₪{pay.toFixed(0)}{effRate ? ` (₪${effRate.toFixed(1)}/שעה)` : ""}{isGlobal ? ` · ${payHours.toFixed(2)} שעות מחושבות (סכום ÷ תעריף)` : ""}
+            {t("toPayLabel")} ₪{pay.toFixed(0)}{effRate ? ` (₪${effRate.toFixed(1)}/${t("hoursSuffix")})` : ""}{isGlobal ? ` · ${payHours.toFixed(2)} ${t("calculatedHoursSuffix")}` : ""}
           </span>
         )}
       </div>
+      </div>
+      )}
     </div>
   );
 }
 
 function SummaryTab({ events, employees, isAdmin, session, rates, payrollByEmployeeId }) {
+  const { t } = useLang();
   const [sortDir, setSortDir] = useState("asc"); // asc | desc - alphabetical by name, same as the Workers tab
   const months = useMemo(() => {
     const set = new Set(events.map((e) => monthKey(e.date)));
@@ -2646,7 +3400,7 @@ function SummaryTab({ events, employees, isAdmin, session, rates, payrollByEmplo
   const exportAttendanceForEmployee = (employeeId, employeeName) => {
     const rows = buildMichpalAttendanceRows(events, employeeId, selMonth);
     if (!rows.length) {
-      alert("אין נתוני שעון כניסה/יציאה לעובד/ת זה בחודש זה.");
+      alert(t("noAttendanceDataAlert"));
       return;
     }
     const safeName = (employeeName || "עובד").replace(/\s+/g, "_");
@@ -2692,7 +3446,7 @@ function SummaryTab({ events, employees, isAdmin, session, rates, payrollByEmplo
           addPayrollSheet(wb, sheetTitle, `דוח נוכחות מסכם לחישוב שכר - ${label}`, SUMMARY_COLUMNS, rows);
         });
       if (!wb.worksheets.length) {
-        alert("אין נתונים לשנה זו.");
+        alert(t("noDataForYearAlert"));
         return;
       }
       await downloadWorkbook(wb, `baristime-summary-${selYear}.xlsx`);
@@ -2713,7 +3467,7 @@ function SummaryTab({ events, employees, isAdmin, session, rates, payrollByEmplo
         rows.forEach((row) => allRows.push([monthLabel(mKey), ...row]));
       });
     if (!allRows.length) {
-      alert("אין נתונים לשנה זו.");
+      alert(t("noDataForYearAlert"));
       return;
     }
     const aoa = buildTitledAOA(`דוח נוכחות שנתי לחישוב שכר - ${selYear}`, headers, allRows);
@@ -2724,7 +3478,7 @@ function SummaryTab({ events, employees, isAdmin, session, rates, payrollByEmplo
     <div>
       <Card style={{ marginBottom: 14, display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-          <span style={{ fontWeight: 700, fontSize: 14 }}>חודש:</span>
+          <span style={{ fontWeight: 700, fontSize: 14 }}>{t("monthLabel")}</span>
           <select
             value={selMonth}
             onChange={(e) => setSelMonth(e.target.value)}
@@ -2738,7 +3492,7 @@ function SummaryTab({ events, employees, isAdmin, session, rates, payrollByEmplo
           {isAdmin && (
             <>
               <Btn variant="ghost" small onClick={() => setSortDir((d) => (d === "asc" ? "desc" : "asc"))}>
-                <ArrowUpDown size={13} /> מיון {sortDir === "asc" ? "א-ת" : "ת-א"}
+                <ArrowUpDown size={13} /> {t("sortLabel")} {sortDir === "asc" ? t("sortAsc") : t("sortDesc")}
               </Btn>
               <Btn variant="ghost" small onClick={exportCSV}>
                 <Download size={13} /> CSV
@@ -2750,13 +3504,13 @@ function SummaryTab({ events, employees, isAdmin, session, rates, payrollByEmplo
           )}
         </div>
         <div className="mono" style={{ fontSize: 13, color: COLORS.muted }}>
-          {monthEvents.length} {monthEvents.length === 1 ? "יום אירוע" : "ימי אירועים"} · סה"כ {totalHours.toFixed(2)} שעות{isAdmin && totalPay > 0 ? ` · ₪${totalPay.toFixed(0)}` : ""}
+          {monthEvents.length} {monthEvents.length === 1 ? t("eventDaySingular") : t("eventDayPlural")} · סה"כ {totalHours.toFixed(2)} {t("hoursSuffix")}{isAdmin && totalPay > 0 ? ` · ₪${totalPay.toFixed(0)}` : ""}
         </div>
       </Card>
 
       {isAdmin && (
         <Card style={{ marginBottom: 20, display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-          <span style={{ fontWeight: 700, fontSize: 14 }}>דוח שנתי:</span>
+          <span style={{ fontWeight: 700, fontSize: 14 }}>{t("yearlyReportLabel")}</span>
           <select
             value={selYear}
             onChange={(e) => setSelYear(e.target.value)}
@@ -2767,7 +3521,7 @@ function SummaryTab({ events, employees, isAdmin, session, rates, payrollByEmplo
               <option key={y} value={y}>{y}</option>
             ))}
           </select>
-          <span style={{ fontSize: 12, color: COLORS.muted }}>({yearMonthsWithData.length} חודשים עם נתונים)</span>
+          <span style={{ fontSize: 12, color: COLORS.muted }}>({yearMonthsWithData.length}{t("monthsWithDataSuffix")})</span>
           <Btn variant="ghost" small onClick={exportYearlyCSV}>
             <Download size={13} /> CSV שנתי
           </Btn>
@@ -2778,7 +3532,7 @@ function SummaryTab({ events, employees, isAdmin, session, rates, payrollByEmplo
       )}
 
       {visibleEmployees.length === 0 || visibleEmployees.every((emp) => !perEmployee[emp.id]) ? (
-        <EmptyState text="אין נתונים לחודש זה עדיין." />
+        <EmptyState text={t("noDataThisMonth")} />
       ) : (
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           {visibleEmployees
@@ -2800,6 +3554,8 @@ function SummaryTab({ events, employees, isAdmin, session, rates, payrollByEmplo
 }
 
 function SummaryRow({ employee, data, showPay, onExportAttendance }) {
+  const { t, lang } = useLang();
+  const locale = lang === "en" ? "en-US" : "he-IL";
   const [open, setOpen] = useState(false);
   const avgPerDay = data.dayCount ? data.hours / data.dayCount : 0;
   const avgHourlyRate = data.hours ? data.pay / data.hours : null;
@@ -2810,10 +3566,10 @@ function SummaryRow({ employee, data, showPay, onExportAttendance }) {
         <div style={{ fontWeight: 700 }} className="title-font">{employee.name}</div>
         <div style={{ display: "flex", alignItems: "center", gap: 16 }}>
           <div className="mono" style={{ fontSize: 12.5, color: COLORS.muted }}>
-            {data.dayCount} {data.dayCount === 1 ? "יום עבודה" : "ימי עבודה"}
+            {data.dayCount} {data.dayCount === 1 ? t("workDaySingular") : t("workDayPlural")}
           </div>
           <div className="mono" style={{ fontSize: 14, fontWeight: 700, color: COLORS.brassDark }}>
-            {data.hours.toFixed(2)} שעות
+            {data.hours.toFixed(2)} {t("hoursSuffix")}
           </div>
           {showPay && data.pay > 0 && <div className="mono" style={{ fontSize: 13, color: COLORS.green, fontWeight: 700 }}>₪{data.pay.toFixed(0)}</div>}
         </div>
@@ -2822,28 +3578,28 @@ function SummaryRow({ employee, data, showPay, onExportAttendance }) {
         <div style={{ marginTop: 10, paddingTop: 10, borderTop: `1px dashed ${COLORS.border}`, display: "flex", flexDirection: "column", gap: 6 }}>
           {data.byEvent.map((ev, i) => (
             <div key={i} style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5, color: COLORS.muted }}>
-              <span>{ev.eventName} · {fmtDate(ev.date)}</span>
+              <span>{ev.eventName} · {fmtDate(ev.date, locale)}</span>
               <span className="mono">
-                {ev.hours.toFixed(2)} שעות
-                {showPay && ev.effRate ? ` · ₪${ev.effRate.toFixed(1)}/שעה` : ""}
+                {ev.hours.toFixed(2)} {t("hoursSuffix")}
+                {showPay && ev.effRate ? ` · ₪${ev.effRate.toFixed(1)}/${t("perHour")}` : ""}
                 {showPay && ev.pay > 0 ? ` · ₪${ev.pay.toFixed(0)}` : ""}
               </span>
             </div>
           ))}
           <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5, color: COLORS.muted, marginTop: 4, paddingTop: 6, borderTop: `1px dashed ${COLORS.border}` }}>
-            <span>ממוצע ליום</span>
-            <span className="mono">{avgPerDay.toFixed(2)} שעות</span>
+            <span>{t("averagePerDay")}</span>
+            <span className="mono">{avgPerDay.toFixed(2)} {t("hoursSuffix")}</span>
           </div>
           {showPay && avgHourlyRate != null && (
             <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5, color: COLORS.muted }}>
-              <span>תעריף שעתי ממוצע</span>
-              <span className="mono">₪{avgHourlyRate.toFixed(1)}/שעה</span>
+              <span>{t("averageHourlyRate")}</span>
+              <span className="mono">₪{avgHourlyRate.toFixed(1)}/{t("perHour")}</span>
             </div>
           )}
           {onExportAttendance && (
             <div style={{ marginTop: 4, paddingTop: 8, borderTop: `1px dashed ${COLORS.border}` }} onClick={(e) => e.stopPropagation()}>
               <Btn small variant="ghost" onClick={onExportAttendance}>
-                <Download size={12} /> יצוא קובץ נוכחות (מיכפל)
+                <Download size={12} /> {t("exportAttendanceFile")}
               </Btn>
             </div>
           )}
