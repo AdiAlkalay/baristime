@@ -84,6 +84,61 @@ service cloud.firestore {
       allow read, write: if isAdmin();
     }
 
+    // Password-reset tokens - written and read EXCLUSIVELY by the
+    // requestPasswordReset/confirmPasswordReset Cloud Functions via the
+    // Admin SDK, which bypasses these rules entirely. Denying all client
+    // access here is a deliberate defense-in-depth measure, not a
+    // functional requirement - even if these rules were somehow bypassed,
+    // a client still can't read or forge a reset token.
+    match /passwordResets/{token} {
+      allow read, write: if false;
+    }
+
+    // Notifications admins publish (manually, or automatically via the
+    // scheduled event-reminder Cloud Function). Any signed-in visitor can
+    // read the full list - same broad-read trade-off already accepted for
+    // app-data above - and the CLIENT filters down to only the ones whose
+    // audience actually matches them (all / regular workers / a specific
+    // event's participants / specific people). Only an admin (or the Admin
+    // SDK, which bypasses rules) can create/edit/delete one.
+    match /notifications/{id} {
+      allow read: if isSignedIn();
+      allow create, update, delete: if isAdmin();
+    }
+
+    // Per-person "which notification ids have I already read" - each
+    // person's own doc, so marking something read never needs write access
+    // to the notification itself (which stays admin-only above).
+    match /notificationReads/{username} {
+      allow read, write: if isOwner(username) || isAdmin();
+    }
+
+    // Per-email cooldown markers for the requestUsernameReminder Cloud
+    // Function ("forgot your username"), keyed by a hash of the address. Only
+    // that function touches them, via the Admin SDK, which bypasses these
+    // rules - so clients get no access at all (defense in depth, like
+    // passwordResets above).
+    match /usernameReminders/{id} {
+      allow read, write: if false;
+    }
+
+    // Global, admin-managed app settings (currently just the overtime
+    // threshold). Readable by any signed-in visitor, since every person's
+    // own monthly summary needs it to split regular vs. extra hours; only an
+    // admin can change it.
+    match /settings/{id} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin();
+    }
+
+    // Web Push (FCM) device tokens, one doc per person (a list, since one
+    // person can have more than one device registered). Only that person or
+    // an admin can read/write it - the sendNotificationPush Cloud Function
+    // reads these via the Admin SDK, which bypasses these rules entirely.
+    match /fcmTokens/{username} {
+      allow read, write: if isOwner(username) || isAdmin();
+    }
+
     // Shared employees(names)+events blob. Any signed-in (anonymous-auth)
     // visitor can read/write it, since this is what lets regular users clock
     // themselves in/out. This is the one place still not locked down per-role

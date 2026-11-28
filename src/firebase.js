@@ -1,7 +1,9 @@
 import { initializeApp } from "firebase/app";
-import { getFirestore, doc, collection, getDoc, deleteDoc, onSnapshot, setDoc, runTransaction } from "firebase/firestore";
+import { getFirestore, doc, collection, getDoc, deleteDoc, onSnapshot, setDoc, runTransaction, addDoc, query, orderBy, arrayUnion } from "firebase/firestore";
 import { getAuth, signInAnonymously, onAuthStateChanged } from "firebase/auth";
 import { getStorage, ref as storageRef, uploadBytes, getDownloadURL, deleteObject } from "firebase/storage";
+import { getFunctions } from "firebase/functions";
+import { getMessaging, getToken, isSupported as isMessagingSupported } from "firebase/messaging";
 
 // Paste your config from Firebase Console -> Project settings -> Your apps -> Web app
 const firebaseConfig = {
@@ -18,14 +20,17 @@ const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app);
 export const auth = getAuth(app);
 export const storage = getStorage(app);
+export const functions = getFunctions(app);
 
 // Every visitor is signed in anonymously behind the scenes. This is what
 // gives Firestore security rules a real request.auth to check — without it,
 // rules can't conditionally allow/deny anything at all.
 let authReadyPromise = null;
 export function ensureAuthed() {
+  // Already signed in right now - nothing to wait for.
+  if (auth.currentUser) return Promise.resolve(auth.currentUser);
   if (!authReadyPromise) {
-    authReadyPromise = new Promise((resolve, reject) => {
+    const p = new Promise((resolve, reject) => {
       const unsub = onAuthStateChanged(auth, (user) => {
         if (user) {
           unsub();
@@ -37,6 +42,14 @@ export function ensureAuthed() {
         reject(err);
       });
     });
+    authReadyPromise = p;
+    // Never remember the outcome forever. This used to cache the first result
+    // for the whole page session - so ONE failed sign-in (e.g. a brief network
+    // drop while the app was loading) made every later call fail until a page
+    // reload, and a session that was lost mid-visit was never re-established.
+    // Now the next call simply tries again (or sees the live currentUser above).
+    const reset = () => { if (authReadyPromise === p) authReadyPromise = null; };
+    p.then(reset, reset);
   }
   return authReadyPromise;
 }
@@ -230,4 +243,106 @@ export async function deleteUserAccount(username, employeeId) {
     tasks.push(deleteDoc(doc(db, "employeeNotes", employeeId)).catch(() => {}));
   }
   await Promise.all(tasks);
+}
+
+// Admin-published (or automatic, e.g. event reminders) notifications. Any
+// signed-in visitor can read the full list per the security rules - the
+// CLIENT is responsible for filtering down to only the ones whose audience
+// actually applies to the current person (see resolveNotificationAudience
+// in App.jsx). Ordered newest-first.
+export function subscribeToNotifications(callback) {
+  return onSnapshot(
+    query(collection(db, "notifications"), orderBy("createdAt", "desc")),
+    (snap) => {
+      const list = [];
+      snap.forEach((d) => list.push({ id: d.id, ...d.data() }));
+      callback(list);
+    },
+    () => callback([])
+  );
+}
+
+// audience: { type: "all" | "workers" | "event" | "users", eventId?, userIds? }
+export async function createNotification({ message, audience, sendEmail, automatic, createdBy }) {
+  await ensureAuthed();
+  await addDoc(collection(db, "notifications"), {
+    message,
+    audience,
+    sendEmail: !!sendEmail,
+    automatic: !!automatic,
+    createdBy: createdBy || null,
+    createdAt: new Date().toISOString(),
+  });
+}
+
+// Each person's own "which notification ids have I already read" doc - kept
+// separate from the notification itself so marking something read never
+// needs write access to admin-authored content.
+export function subscribeToMyReadIds(username, callback) {
+  if (!username) return () => {};
+  return onSnapshot(
+    doc(db, "notificationReads", username),
+    (snap) => callback(snap.exists() ? (snap.data().readIds || []) : []),
+    () => callback([])
+  );
+}
+
+// Global, admin-managed settings (settings/global). Currently just the
+// overtime threshold - the number of hours in a single shift after which the
+// remaining hours count as "extra hours". Everyone can read it (each person's
+// own monthly summary needs it); only an admin can write it (see the rules).
+// On a read error (e.g. rules not deployed yet) callers just fall back to
+// their built-in default instead of breaking.
+export function subscribeToSettings(callback) {
+  return onSnapshot(
+    doc(db, "settings", "global"),
+    (snap) => callback(snap.exists() ? snap.data() : {}),
+    () => callback({})
+  );
+}
+
+export async function saveOvertimeThreshold(hours) {
+  await ensureAuthed();
+  await setDoc(doc(db, "settings", "global"), { overtimeThreshold: Number(hours) }, { merge: true });
+}
+
+// Global pay rules (settings/global.payRules) - an ordered list of
+// { id, name, enabled, days, dateFrom, dateTo, fromHour, toHour, percent }.
+// The caller (App.jsx) passes an already-cleaned array: Firestore rejects
+// `undefined` values, so every optional field is a real null/""/[] there.
+export async function savePayRules(rules) {
+  await ensureAuthed();
+  await setDoc(doc(db, "settings", "global"), { payRules: Array.isArray(rules) ? rules : [] }, { merge: true });
+}
+
+export async function markNotificationRead(username, notificationId) {
+  await ensureAuthed();
+  await setDoc(doc(db, "notificationReads", username), { readIds: arrayUnion(notificationId) }, { merge: true });
+}
+
+// Web Push (FCM) - reaches a person even with the app/browser fully closed,
+// unlike the client-side Notification() calls used elsewhere in this app
+// (those only work while a tab is at least open, even if backgrounded).
+// Only ever called after the browser's own Notification permission is
+// already "granted" - this just additionally registers this specific
+// device for push delivery.
+export async function registerForPushNotifications(username) {
+  const vapidKey = (typeof import.meta !== "undefined" && import.meta.env && import.meta.env.VITE_FCM_VAPID_KEY) || null;
+  if (!vapidKey || !username) return null;
+  try {
+    const supported = await isMessagingSupported();
+    if (!supported) return null;
+    const messaging = getMessaging(app);
+    const registration = await navigator.serviceWorker.ready;
+    const token = await getToken(messaging, { vapidKey, serviceWorkerRegistration: registration });
+    if (!token) return null;
+    await ensureAuthed();
+    // A person can have more than one device (phone + laptop) - each token
+    // just gets added to their own list, de-duplicated automatically since
+    // arrayUnion never adds an identical value twice.
+    await setDoc(doc(db, "fcmTokens", username), { tokens: arrayUnion(token) }, { merge: true });
+    return token;
+  } catch (e) {
+    return null; // unsupported browser, permission race, etc. - fail silently
+  }
 }

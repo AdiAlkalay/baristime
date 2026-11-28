@@ -1,5 +1,6 @@
-import { db, ensureAuthed, auth, addEmployeeToSharedData } from "./firebase";
+import { db, ensureAuthed, auth, functions, addEmployeeToSharedData } from "./firebase";
 import { doc, getDoc, setDoc, updateDoc, deleteField } from "firebase/firestore";
+import { httpsCallable } from "firebase/functions";
 
 const INVITE_CODE = "CHAPLIN26";
 const DEFAULT_PASSWORD = "1234"; // new users get this, then must change it on first login
@@ -29,9 +30,186 @@ function isValidPhone(normalized) {
   return /^0\d{7,10}$/.test(normalized);
 }
 
+function normalizeEmail(raw) {
+  return (raw || "").trim().toLowerCase();
+}
+
+function isValidEmail(email) {
+  if (!email) return true; // optional field - empty is fine
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
 function uid() {
   return Math.random().toString(36).slice(2, 10);
 }
+
+// ---------------------------------------------------------------------------
+// Plain-language error reporting.
+//
+// Raw Firebase errors ("Missing or insufficient permissions.", "internal",
+// "Failed to get document because the client is offline.") mean nothing - or
+// sound alarming - to the people actually using this app. Everything in this
+// block turns them into one short sentence saying what happened and what to
+// try next, in the language the UI is currently showing. The technical
+// detail is still logged to the browser console for whoever has to debug it.
+// ---------------------------------------------------------------------------
+
+// The language the UI is showing right now (i18n.jsx mirrors it into
+// localStorage); falls back to Hebrew, the app's default.
+function currentLang() {
+  try {
+    return window.localStorage.getItem("baristime_lang") === "en" ? "en" : "he";
+  } catch (e) {
+    return "he";
+  }
+}
+
+function pick(pair) {
+  return pair[currentLang()] || pair.he;
+}
+
+// Firebase error codes arrive as "permission-denied", "auth/network-request-failed",
+// "functions/internal" etc. - strip the product prefix so one check covers all.
+function errorCodeOf(e) {
+  return String(e?.code || "").replace(/^(auth|functions|storage)\//, "");
+}
+
+const NETWORK_ERROR_CODES = new Set(["unavailable", "network-request-failed", "deadline-exceeded"]);
+
+const MSG = {
+  network: {
+    he: "בעיית תקשורת עם השרת. בדקו את החיבור לאינטרנט ונסו שוב.",
+    en: "Couldn't reach the server. Check your internet connection and try again.",
+  },
+  sessionExpired: {
+    he: "ההתחברות למערכת פגה. רעננו את הדף והתחברו מחדש.",
+    en: "Your session expired. Refresh the page and log in again.",
+  },
+  permission: {
+    he: "אין הרשאה לבצע את הפעולה. ייתכן שההתחברות פגה – רעננו את הדף והתחברו מחדש. אם הבעיה נמשכת, פנו למנהל.",
+    en: "You don't have permission to do that - your session may have expired. Refresh the page and log in again. If it keeps happening, contact your manager.",
+  },
+  tooMany: {
+    he: "יותר מדי ניסיונות בזמן קצר. המתינו רגע ונסו שוב.",
+    en: "Too many attempts in a short time. Wait a moment and try again.",
+  },
+  generic: {
+    he: "אירעה שגיאה לא צפויה. נסו שוב, ואם הבעיה נמשכת פנו למנהל.",
+    en: "Something unexpected went wrong. Try again, and contact your manager if it keeps happening.",
+  },
+  invalidEmail: {
+    he: "כתובת אימייל לא תקינה",
+    en: "That email address isn't valid",
+  },
+  errorCodeLabel: { he: "קוד שגיאה:", en: "Error code:" },
+
+  // Registration, step by step (see registerUserOnce below).
+  connect: {
+    he: "לא הצלחנו להתחבר לשרת. בדקו את החיבור לאינטרנט ונסו שוב.",
+    en: "Couldn't connect to the server. Check your internet connection and try again.",
+  },
+  sessionLost: {
+    he: "החיבור למערכת פג, ולכן לא ניתן להמשיך. רעננו את הדף ונסו שוב.",
+    en: "Your connection to the system expired, so we can't continue. Refresh the page and try again.",
+  },
+  createDenied: {
+    he: "לא הצלחנו ליצור את החשבון. ייתכן שההרשמה כבר בוצעה (למשל בלחיצה כפולה) – נסו להתחבר עם שם המשתמש והסיסמה הראשונית 1234. אם זה לא עוזר, רעננו את הדף ונסו שוב.",
+    en: "We couldn't create the account. The registration may have already gone through (for example from a double tap) - try logging in with your username and the initial password 1234. If that doesn't help, refresh the page and try again.",
+  },
+  createUnsure: {
+    he: "לא בטוח שההרשמה הושלמה. נסו להתחבר עם שם המשתמש והסיסמה הראשונית 1234; אם זה לא מצליח, בדקו את החיבור לאינטרנט ונסו להירשם שוב.",
+    en: "We're not sure the registration finished. Try logging in with your username and the initial password 1234; if that doesn't work, check your internet connection and register again.",
+  },
+  createdPartial: {
+    he: "החשבון נוצר, אך לא הצלחנו להשלים את ההגדרה. התחברו עם שם המשתמש והסיסמה הראשונית 1234 והמשיכו משם.",
+    en: "Your account was created, but setup didn't finish. Log in with your username and the initial password 1234 and continue from there.",
+  },
+  registrationGeneric: {
+    he: "אירעה שגיאה בהרשמה. נסו שוב, ואם הבעיה נמשכת פנו למנהל.",
+    en: "Something went wrong during registration. Try again, and contact your manager if it keeps happening.",
+  },
+  usernameTaken: {
+    he: "שם המשתמש הזה כבר תפוס. אם בדיוק נרשמתם ונתקלתם בשגיאה – נסו להתחבר עם שם המשתמש והסיסמה הראשונית 1234. אחרת, בחרו שם אחר.",
+    en: "That username is already taken. If you just registered and hit an error, try logging in with your username and the initial password 1234. Otherwise, pick a different username.",
+  },
+};
+
+// An Error whose message is already a finished, user-ready sentence.
+function friendlyMsg(pair) {
+  const err = new Error(pick(pair));
+  err.friendly = true;
+  return err;
+}
+
+// Turns ANY error into the sentence a person should see. Never returns raw
+// English Firebase text: our own plain-Hebrew validation errors and the
+// Hebrew messages the Cloud Functions throw are passed through as written,
+// recognised Firebase codes get a specific explanation, and everything else
+// falls back to a generic "try again" line.
+export function friendlyError(e, fallback) {
+  if (e && e.friendly) return e.message;
+  const code = errorCodeOf(e);
+  if (code === "permission-denied") return pick(MSG.permission);
+  if (code === "unauthenticated" || code === "user-token-expired" || code === "requires-recent-login") return pick(MSG.sessionExpired);
+  if (NETWORK_ERROR_CODES.has(code)) return pick(MSG.network);
+  if (code === "resource-exhausted" || code === "too-many-requests") return pick(MSG.tooMany);
+  if (e && e.message && /[\u0590-\u05FF]/.test(e.message)) return e.message;
+  return fallback || pick(MSG.generic);
+}
+
+function toFriendlyError(e) {
+  if (e && e.friendly) return e;
+  const err = new Error(friendlyError(e));
+  err.friendly = true;
+  err.code = e?.code;
+  err.cause = e;
+  return err;
+}
+
+// Wraps an auth function so that whatever it throws reaches the UI as a
+// friendly sentence (the original error is still logged to the console).
+function guarded(fn) {
+  return async (...args) => {
+    try {
+      return await fn(...args);
+    } catch (e) {
+      if (e && !e.friendly && e.code) console.error(`[auth] ${fn.name} failed`, e);
+      throw toFriendlyError(e);
+    }
+  };
+}
+
+// Runs ONE named step of the multi-step registration. On failure it logs the
+// technical detail (error code, which step, which anonymous session) and
+// throws a step-specific explanation ending with a short code the person can
+// quote (e.g. "REG-4"), so the next report says exactly which write failed.
+// `explain` maps a Firebase error code to the message to show; `network` and
+// `default` are the fallbacks.
+async function runStep(stepCode, explain, fn) {
+  try {
+    return await fn();
+  } catch (e) {
+    if (e && e.friendly) throw e;
+    console.error(`[register] step ${stepCode} failed`, { code: e?.code, message: e?.message, uid: auth.currentUser?.uid || null });
+    const code = errorCodeOf(e);
+    const pair = explain[code] || (NETWORK_ERROR_CODES.has(code) ? explain.network : null) || explain.default || MSG.registrationGeneric;
+    const err = new Error(`${pick(pair)} ${pick(MSG.errorCodeLabel)} ${stepCode}`);
+    err.friendly = true;
+    err.code = e?.code;
+    err.step = stepCode;
+    err.cause = e;
+    throw err;
+  }
+}
+
+// The public auth API. Function declarations are hoisted, so these can sit
+// here even though the implementations are defined further down the file.
+export const loginUser = guarded(loginUserImpl);
+export const completeProfile = guarded(completeProfileImpl);
+export const updateUserProfile = guarded(updateUserProfileImpl);
+export const changePassword = guarded(changePasswordImpl);
+export const requestPasswordReset = guarded(requestPasswordResetImpl);
+export const requestUsernameReminder = guarded(requestUsernameReminderImpl);
 
 function randomSaltHex(len = 16) {
   const arr = new Uint8Array(len);
@@ -102,7 +280,7 @@ export async function ensureAdminSeed() {
   }
 }
 
-export async function loginUser(username, password) {
+async function loginUserImpl(username, password) {
   await ensureAuthed();
   const cleanUsername = username.trim();
   if (!cleanUsername || !password) throw new Error("יש למלא שם משתמש וסיסמה");
@@ -128,16 +306,33 @@ export async function loginUser(username, password) {
 // That used to be a real bug: if the caller's follow-up call ever failed or
 // got skipped (closed tab, flaky network), the person ended up with a fully
 // working login but was invisible in the Workers tab, with no obvious error.
-export async function registerUser(inviteCode, username, isFreelancer) {
-  await ensureAuthed();
+// Several things can fire registration twice at once: a double tap on the
+// button, or Enter plus a click. The two attempts then race: both pass the
+// "is the username free?" check, the first creates users/{name}, and the
+// second's write lands on an EXISTING document - which the security rules
+// treat as an update by a different employeeId, so it is rejected with
+// "Missing or insufficient permissions". Whoever loses that race saw a scary
+// error even though the account was created. Now a second call while one is
+// already running simply joins the first attempt and gets its result.
+let registerInFlight = null;
+export function registerUser(inviteCode, username, isFreelancer) {
+  if (registerInFlight) return registerInFlight;
+  registerInFlight = registerUserOnce(inviteCode, username, isFreelancer).finally(() => {
+    registerInFlight = null;
+  });
+  return registerInFlight;
+}
+
+async function registerUserOnce(inviteCode, username, isFreelancer) {
+  await runStep("REG-1", { default: MSG.connect }, () => ensureAuthed());
   if ((inviteCode || "").trim() !== INVITE_CODE) throw new Error("קוד הזמנה שגוי");
   const cleanUsername = (username || "").trim();
   if (!cleanUsername) throw new Error("יש להזין שם משתמש");
   if (!isSafeUsername(cleanUsername)) throw new Error("שם משתמש לא תקין");
 
   const ref = doc(db, "users", cleanUsername);
-  const existing = await getDoc(ref);
-  if (existing.exists()) throw new Error("שם המשתמש הזה כבר תפוס, נסה/י שם אחר");
+  const existing = await runStep("REG-2", { "permission-denied": MSG.sessionLost, network: MSG.network, default: MSG.registrationGeneric }, () => getDoc(ref));
+  if (existing.exists()) throw friendlyMsg(MSG.usernameTaken);
 
   const salt = randomSaltHex();
   const hash = await hashPassword(DEFAULT_PASSWORD, salt);
@@ -152,17 +347,21 @@ export async function registerUser(inviteCode, username, isFreelancer) {
     profileComplete: false,
     employeeId,
   };
-  await setDoc(ref, record);
-  await linkProfile(record);
+  await runStep("REG-3", { "permission-denied": MSG.createDenied, default: MSG.createUnsure }, () => setDoc(ref, record));
+  await runStep("REG-4", { default: MSG.createdPartial }, () => linkProfile(record));
   // Needs to happen after linkProfile, since payrollInfo's security rule
   // checks ownership via the userProfiles/{uid} link just written above.
-  await setDoc(doc(db, "payrollInfo", cleanUsername), {
-    username: cleanUsername,
-    employeeId,
-    isFreelancer: !!isFreelancer,
-  });
+  await runStep("REG-5", { default: MSG.createdPartial }, () =>
+    setDoc(doc(db, "payrollInfo", cleanUsername), {
+      username: cleanUsername,
+      employeeId,
+      isFreelancer: !!isFreelancer,
+    })
+  );
   // Also happens here, not left to the caller - see the function comment above.
-  await addEmployeeToSharedData({ id: employeeId, name: record.fullName, username: cleanUsername, rate: null });
+  await runStep("REG-6", { default: MSG.createdPartial }, () =>
+    addEmployeeToSharedData({ id: employeeId, name: record.fullName, username: cleanUsername, rate: null })
+  );
   return record;
 }
 
@@ -172,13 +371,15 @@ export async function registerUser(inviteCode, username, isFreelancer) {
 // document (not the users/{username} credential doc), because that document
 // can be read-by-name by any signed-in visitor to check login credentials -
 // bank details must never live there.
-export async function completeProfile(username, { fullName, phone, bankDetails }) {
+async function completeProfileImpl(username, { fullName, phone, email, bankDetails }) {
   await ensureAuthed();
   const cleanName = (fullName || "").trim();
   if (!cleanName) throw new Error("יש להזין שם מלא");
   if (!/^[\u0590-\u05FF\s'"-]+$/.test(cleanName)) throw new Error("יש להזין שם בעברית");
   const cleanPhone = normalizePhone(phone);
   if (!isValidPhone(cleanPhone)) throw new Error("מספר טלפון לא תקין (לדוגמה 0501234567 או ‎+972501234567‎)");
+  const cleanEmail = normalizeEmail(email);
+  if (!isValidEmail(cleanEmail)) throw new Error("כתובת אימייל לא תקינה");
   const cleanBankDetails = normalizeBankDetails(bankDetails);
 
   const ref = doc(db, "users", username);
@@ -195,25 +396,39 @@ export async function completeProfile(username, { fullName, phone, bankDetails }
       username,
       employeeId: existing.employeeId,
       phone: cleanPhone,
+      email: cleanEmail,
       ...cleanBankDetails,
     },
     { merge: true }
   );
 
-  const updated = { ...existing, ...userPatch, phone: cleanPhone, bankDetails: cleanBankDetails };
+  const updated = { ...existing, ...userPatch, phone: cleanPhone, email: cleanEmail, bankDetails: cleanBankDetails };
   await linkProfile(updated);
   return updated;
 }
 
 // Lets a logged-in user edit their own display name, phone, and bank details
-// from the personal page. Does NOT touch username/role/employeeId/password.
-export async function updateUserProfile(username, { fullName, phone, bankDetails }) {
+// from the personal page - OR lets an admin edit someone ELSE's, from the
+// Workers-tab edit dialog. Does NOT touch username/role/employeeId/password.
+//
+// isSelfEdit MUST be true only when the person being edited is the SAME as
+// whoever is currently logged in on this browser - it controls whether
+// linkProfile() re-syncs THIS session's own identity doc afterward. Getting
+// this wrong is a real bug, not just a display quirk: linkProfile() writes
+// to userProfiles/{the CURRENT browser's own uid} - if an admin editing a
+// DIFFERENT worker ever triggered it, it would silently overwrite the
+// admin's own session identity with that worker's (role: "user"), which
+// immediately fails every isAdmin()/isOwner() check for the rest of the
+// admin's session until they log in again.
+async function updateUserProfileImpl(username, { fullName, phone, email, bankDetails, isSelfEdit }) {
   await ensureAuthed();
   const cleanName = (fullName || "").trim();
   if (!cleanName) throw new Error("יש להזין שם מלא");
   if (!/^[\u0590-\u05FF\s'"-]+$/.test(cleanName)) throw new Error("יש להזין שם בעברית");
   const cleanPhone = normalizePhone(phone);
   if (!isValidPhone(cleanPhone)) throw new Error("מספר טלפון לא תקין (לדוגמה 0501234567 או ‎+972501234567‎)");
+  const cleanEmail = normalizeEmail(email);
+  if (!isValidEmail(cleanEmail)) throw new Error("כתובת אימייל לא תקינה");
   const cleanBankDetails = normalizeBankDetails(bankDetails);
 
   const ref = doc(db, "users", username);
@@ -230,13 +445,16 @@ export async function updateUserProfile(username, { fullName, phone, bankDetails
       username,
       employeeId: existing.employeeId,
       phone: cleanPhone,
+      email: cleanEmail,
       ...cleanBankDetails,
     },
     { merge: true }
   );
 
-  const updated = { ...existing, ...userPatch, phone: cleanPhone, bankDetails: cleanBankDetails };
-  await linkProfile(updated); // keep userProfiles.fullName in sync too
+  const updated = { ...existing, ...userPatch, phone: cleanPhone, email: cleanEmail, bankDetails: cleanBankDetails };
+  if (isSelfEdit) {
+    await linkProfile(updated); // keep userProfiles.fullName in sync too - ONLY for a genuine self-edit
+  }
   return updated;
 }
 
@@ -267,7 +485,7 @@ export async function setFreelancerStatus(username, isFreelancer) {
   await setDoc(doc(db, "payrollInfo", username), { isFreelancer: !!isFreelancer }, { merge: true });
 }
 
-export async function changePassword(username, oldPassword, newPassword) {
+async function changePasswordImpl(username, oldPassword, newPassword) {
   await ensureAuthed();
   if (!newPassword || newPassword.length < 4) throw new Error("הסיסמה החדשה חייבת להכיל לפחות 4 תווים");
   const ref = doc(db, "users", username);
@@ -328,3 +546,47 @@ export async function setUserLanguage(username, lang) {
 }
 
 export const SESSION_KEY = "baristime-session-username";
+
+// "Forgot your username": asks the requestUsernameReminder Cloud Function to
+// email the username(s) registered to this address. Like requestPasswordReset
+// below, it resolves the same way whether or not any account uses that email
+// (see functions/index.js), so the caller must always show a generic "if it's
+// linked to an account, we've sent it" message. Only a malformed address is
+// rejected here - that reveals nothing about who is registered.
+async function requestUsernameReminderImpl(email) {
+  const clean = normalizeEmail(email);
+  if (!clean || !isValidEmail(clean)) throw friendlyMsg(MSG.invalidEmail);
+  const call = httpsCallable(functions, "requestUsernameReminder");
+  await call({ email: clean });
+}
+
+// Calls the requestPasswordReset Cloud Function. Always resolves - never
+// throws for "account doesn't exist" or "no email on file", since the
+// function itself deliberately returns the same generic result either way
+// (see functions/index.js) so this can never be used to check which
+// usernames are registered. The caller should just always show a generic
+// "if that account exists, check your email" message.
+async function requestPasswordResetImpl(username) {
+  const call = httpsCallable(functions, "requestPasswordReset");
+  await call({ username: (username || "").trim() });
+}
+
+// Completes a password reset started via requestPasswordReset(). Computes
+// the new salt+hash CLIENT-SIDE using the exact same scheme as every other
+// password operation in this app, and sends only that (never the plaintext
+// password) to the confirmPasswordReset Cloud Function, which verifies the
+// token and writes it via the Admin SDK.
+export async function confirmPasswordReset(token, newPassword) {
+  if (!newPassword || newPassword.length < 4) throw new Error("הסיסמה החדשה חייבת להכיל לפחות 4 תווים");
+  const salt = randomSaltHex();
+  const hash = await hashPassword(newPassword, salt);
+  const call = httpsCallable(functions, "confirmPasswordReset");
+  try {
+    const result = await call({ token, salt, hash });
+    return result.data; // { ok: true, username }
+  } catch (e) {
+    // Firebase wraps HttpsError messages in e.message already in Hebrew
+    // (see functions/index.js), so just surface it directly.
+    throw new Error(e.message || "אירעה שגיאה באיפוס הסיסמה");
+  }
+}
